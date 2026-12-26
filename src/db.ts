@@ -34,6 +34,133 @@ const SCHEMA_FILES = [
   "schema_qm_port.sql",
 ] as const;
 
+function tableCreateSql(db: DatabaseSync, table: string): string | null {
+  const row = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(table) as { sql: string | null } | undefined;
+  return row?.sql ?? null;
+}
+
+function rebuildWithForeignKeysOff(db: DatabaseSync, fn: () => void): void {
+  // PRAGMA foreign_keys only takes effect outside a transaction.
+  db.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      fn();
+      db.exec("COMMIT;");
+    } catch (err) {
+      if (db.isTransaction) db.exec("ROLLBACK;");
+      throw err;
+    }
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
+}
+
+function migrateSchemaConstraints(db: DatabaseSync): void {
+  const ticketSql = tableCreateSql(db, "re_evaluation_ticket");
+  if (ticketSql && /UNIQUE\s*\(\s*belief_id\s*,\s*cause\s*,\s*status\s*\)/i.test(ticketSql)) {
+    rebuildWithForeignKeysOff(db, () => {
+      db.exec(`
+        CREATE TABLE re_evaluation_ticket__new (
+          id                TEXT PRIMARY KEY,
+          belief_id         TEXT NOT NULL REFERENCES belief(id),
+          cause             TEXT NOT NULL
+                            CHECK (cause IN (
+                              'half_life','defeater','source_expired','aporia_cluster'
+                            )),
+          status            TEXT NOT NULL DEFAULT 'open'
+                            CHECK (status IN ('open','renewed','expired','revised')),
+          created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+          resolved_at       TEXT,
+          resolved_by       TEXT
+                            CHECK (resolved_by IS NULL OR resolved_by IN (
+                              'agent','epistemology','human'
+                            ))
+        );
+        INSERT INTO re_evaluation_ticket__new
+          (id, belief_id, cause, status, created_at, resolved_at, resolved_by)
+        SELECT id, belief_id, cause, status, created_at, resolved_at, resolved_by
+        FROM re_evaluation_ticket;
+        DROP TABLE re_evaluation_ticket;
+        ALTER TABLE re_evaluation_ticket__new RENAME TO re_evaluation_ticket;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ticket_one_open
+          ON re_evaluation_ticket(belief_id, cause) WHERE status = 'open';
+        CREATE INDEX IF NOT EXISTS idx_ticket_open
+          ON re_evaluation_ticket(status) WHERE status = 'open';
+      `);
+      const fk = db.prepare("PRAGMA foreign_key_check(re_evaluation_ticket)").all();
+      if (fk.length > 0) {
+        throw new Error(`cannot migrate re_evaluation_ticket: ${fk.length} foreign-key violation(s)`);
+      }
+    });
+  }
+
+  const vecSql = tableCreateSql(db, "vector_embedding");
+  if (vecSql && !/length\s*\(\s*vector_blob\s*\)\s*=\s*dims\s*\*\s*4/i.test(vecSql)) {
+    rebuildWithForeignKeysOff(db, () => {
+      db.exec(`
+        CREATE TABLE vector_embedding__new (
+          document_id       TEXT PRIMARY KEY REFERENCES vector_document(id) ON DELETE CASCADE,
+          model             TEXT NOT NULL,
+          dims              INTEGER NOT NULL CHECK (dims > 0),
+          vector_blob       BLOB NOT NULL CHECK (length(vector_blob) = dims * 4),
+          embedded_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        );
+        INSERT INTO vector_embedding__new
+          (document_id, model, dims, vector_blob, embedded_at)
+        SELECT document_id, model, dims, vector_blob, embedded_at
+        FROM vector_embedding;
+        DROP TABLE vector_embedding;
+        ALTER TABLE vector_embedding__new RENAME TO vector_embedding;
+        CREATE INDEX IF NOT EXISTS idx_vector_emb_model ON vector_embedding(model);
+      `);
+      const fk = db.prepare("PRAGMA foreign_key_check(vector_embedding)").all();
+      if (fk.length > 0) {
+        throw new Error(`cannot migrate vector_embedding: ${fk.length} foreign-key violation(s)`);
+      }
+    });
+  }
+
+  const voteSql = tableCreateSql(db, "faculty_vote");
+  if (voteSql && !/REFERENCES\s+deliberation\s*\(\s*id\s*\)/i.test(voteSql)) {
+    rebuildWithForeignKeysOff(db, () => {
+      db.exec(`
+        CREATE TABLE faculty_vote__new (
+          id                TEXT PRIMARY KEY,
+          deliberation_id   TEXT NOT NULL REFERENCES deliberation(id) ON DELETE CASCADE,
+          faculty           TEXT NOT NULL
+                            CHECK (faculty IN (
+                              'mind_consciousness',
+                              'epistemology',
+                              'applied_ethics',
+                              'language_logic',
+                              'philosophy_of_tech'
+                            )),
+          vote              TEXT NOT NULL
+                            CHECK (vote IN ('approve','reject','abstain','defer')),
+          rationale         TEXT,
+          model_family      TEXT,
+          created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+          UNIQUE (deliberation_id, faculty)
+        );
+        INSERT INTO faculty_vote__new
+          (id, deliberation_id, faculty, vote, rationale, model_family, created_at)
+        SELECT id, deliberation_id, faculty, vote, rationale, model_family, created_at
+        FROM faculty_vote;
+        DROP TABLE faculty_vote;
+        ALTER TABLE faculty_vote__new RENAME TO faculty_vote;
+        CREATE INDEX IF NOT EXISTS idx_faculty_delib ON faculty_vote(deliberation_id);
+      `);
+      const fk = db.prepare("PRAGMA foreign_key_check(faculty_vote)").all();
+      if (fk.length > 0) {
+        throw new Error(`cannot migrate faculty_vote: ${fk.length} orphan row(s) without deliberation`);
+      }
+    });
+  }
+}
+
 function applySchemas(db: DatabaseSync): void {
   db.exec("PRAGMA foreign_keys = ON;");
   for (const column of ["pinned_ref", "pinned_root"]) {
@@ -57,6 +184,7 @@ function applySchemas(db: DatabaseSync): void {
     const msg = String((err as Error)?.message ?? err);
     if (!/duplicate column name/i.test(msg)) throw err;
   }
+  migrateSchemaConstraints(db);
 }
 
 /** SQLite result codes. `errcode` carries these; `errstr` is their text. */

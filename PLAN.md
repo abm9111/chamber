@@ -13,7 +13,7 @@ plan, in a repository whose product detects exactly that.
 
 `@bu7umaid/chamber` on npm, the MCP Registry, GitHub Marketplace, Claude Code
 plugin (`plugin/`), and Glama, alongside the published Obsidian companion
-plugin (`chamber-obsidian`). Ten CI jobs gate pushes and pull requests:
+plugin (`chamber-obsidian`). Ten CI jobs run on pushes and pull requests:
 `typecheck`, `lint`, `test`, `probes` (with Linux `bwrap` isolation and demos),
 `plugin-windows`, `audit`, `secrets`, `image (stdio)`, `image (deploy)`, and
 `action-selftest`.

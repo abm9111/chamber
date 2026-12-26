@@ -133,7 +133,7 @@ export function activateSkillRegistry(
  */
 function isSafeTriggerRegex(pattern: string): boolean {
   if (pattern.length > 200) return false;
-  if (/\\[1-9]/.test(pattern)) return false;
+  if (/\\[1-9]|\\k</.test(pattern)) return false;
 
   // Track open groups: whether each group contains any quantifier or alternation.
   const groupStack: { hasQuant: boolean; hasAlt: boolean }[] = [];
@@ -164,6 +164,11 @@ function isSafeTriggerRegex(pattern: string): boolean {
     }
     if (ch === "(") {
       groupStack.push({ hasQuant: false, hasAlt: false });
+      if (pattern[i + 1] === "?") {
+        const intro = /^\?(?::|=|!|<=|<!|<[A-Za-z_]\w*>)/.exec(pattern.slice(i + 1));
+        if (!intro) return false;
+        i += intro[0].length;
+      }
       lastWasQuant = false;
       lastWasLazy = false;
       lastClosedGroup = null;
@@ -199,12 +204,11 @@ function isSafeTriggerRegex(pattern: string): boolean {
       }
       if (lastWasQuant) return false; // Stacked quantifiers (`++`, `*+`, `???`, etc.)
       if (lastClosedGroup && (lastClosedGroup.hasQuant || lastClosedGroup.hasAlt)) {
-        // Quantified group containing a quantifier or alternation (e.g. `((a)+)+`, `(a|a)+`, `(a{2,})+`).
+        // Quantified group containing a quantifier (including `?` as in `(a?a?)+`)
+        // or alternation (`(a|a)+`) can backtrack exponentially.
         if (ch !== "?") return false;
       }
-      if (ch !== "?") {
-        for (const g of groupStack) g.hasQuant = true;
-      }
+      for (const g of groupStack) g.hasQuant = true;
       if (isBraceQuant) {
         const end = pattern.indexOf("}", i);
         if (end < 0) return false;

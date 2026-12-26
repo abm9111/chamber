@@ -216,13 +216,9 @@ function dbPath(): string {
  * with exit code 1 rather than dropping into `:memory:`, which would mask
  * corruption or drift with a green exit 0.
  *
- * `openChamberDb`'s own fallbacks needed the same treatment and were not
- * getting it. The `:memory:` leg below repoints `resolvedDbPath`, so `banner()`
- * follows the data; the `/tmp` leg inside `openChamberDb` updated nothing, so
- * stdout kept announcing the durable path while rows landed in
- * `/tmp/chamber.sqlite` and only stderr disagreed — which made
- * `chamber status 2>/dev/null` a confident lie. The `onRedirect` callback
- * closes that: wherever the data actually goes, that is what gets printed.
+ * The `onRedirect` callback repoints `resolvedDbPath` whenever `openChamberDb`
+ * redirects to the per-UID temp fallback or `:memory:`, so `banner()` always
+ * prints the path actually opened.
  */
 function open(): DatabaseSync {
   const requested = dbPath();

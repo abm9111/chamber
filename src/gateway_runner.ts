@@ -153,7 +153,7 @@ function gatedTurn(
   const model = syncCompletionAvailable();
   if (!model.ok) return `turn unavailable: ${model.reason}`;
 
-  const rl = checkRateLimit(surfaceRateKey(channel, chatId, userId ?? chatId));
+  const rl = checkRateLimit(surfaceRateKey(channel, userId ?? chatId, chatId));
   if (!rl.ok) {
     return `rate limited — retry in ${Math.ceil((rl.retryAfterMs ?? 5_000) / 1000)}s`;
   }

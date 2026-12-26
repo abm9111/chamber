@@ -183,7 +183,9 @@ function expectedMmrProofDepth(leafIndex: number, leafCount: number): number {
   let offset = 0;
   let rem = leafCount;
   while (rem > 0) {
-    const height = Math.floor(Math.log2(rem));
+    let height = Math.floor(Math.log2(rem));
+    // Guard against IEEE-754 Math.log2 rounding up at 2^k - 1 for k >= 49.
+    while (height > 0 && 2 ** height > rem) height--;
     const size = 2 ** height;
     peaks.push({ height, startIdx: offset, endIdx: offset + size - 1 });
     offset += size;

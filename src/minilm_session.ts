@@ -450,6 +450,11 @@ export function createMinilmSession(opts?: { command?: string[] }): MinilmSessio
     const msg = roundtrip({ op: "start", command }, ROUNDTRIP_MS);
     if (msg.timeout || msg.ok === false) {
       dead = true;
+      if (msg.timeout) {
+        const w = worker;
+        worker = undefined;
+        void w?.terminate();
+      }
       throw failed(msg.status ?? null, `${msg.stderr || ""}${msg.error || ""}`);
     }
     if (msg.stderr) noteMinilmStderr(msg.stderr);

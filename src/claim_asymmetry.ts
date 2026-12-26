@@ -81,15 +81,28 @@ const SCALES: Readonly<Record<string, number>> = {
   billion: 1_000_000_000,
 };
 
-function tokenize(text: string): string[] {
+function tokenizeWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[‘’]/g, "'")
+    .split(/[^a-z0-9']+/)
+    .filter(Boolean);
+}
+
+function tokenizeNumbers(text: string): string[] {
   return text
     .toLowerCase()
     .replace(/[‘’]/g, "'")
     // Collapse thousands separators (1,000 -> 1000) before splitting on non-alnum.
     .replace(/(\d),(?=\d{3}(?!\d))/g, "$1")
     .split(/[^a-z0-9'.]+/)
-    .map((t) => t.replace(/^\.+|\.+$/g, ""))
-    .filter(Boolean);
+    .flatMap((t) => {
+      const trimmed = t.replace(/^\.+|\.+$/g, "");
+      if (!trimmed) return [];
+      // Preserve single-decimal numbers ("1.5"); split versions/dotted identifiers ("1.5.2", "note.3").
+      if (/^\d+\.\d+$/.test(trimmed)) return [trimmed];
+      return trimmed.split(".").filter(Boolean);
+    });
 }
 
 function readAtom(
@@ -123,50 +136,61 @@ function readAtom(
  * Digits and number words normalise to the same value, so "30 days" and "thirty
  * days" agree rather than reading as a swap. Adjacent tens-then-unit pairs fold
  * ("seventy two" → 72), decimals and thousands commas stay intact ("1.5 thousand"
- * → 1500, "1,000" → 1000), and descending scale compounds fold ("two million
- * three hundred" → 2000300).
+ * → 1500, "1,000" → 1000), and compound scale phrases fold ("two hundred and
+ * fifty thousand" → 250000, "two million three hundred" → 2000300).
  */
 export function readNumbers(text: string): Set<number> {
-  const tokens = tokenize(text);
+  const tokens = tokenizeNumbers(text);
   const out = new Set<number>();
   for (let i = 0; i < tokens.length; i++) {
     const first = readAtom(tokens, i);
     if (!first) continue;
-    let val = first.value;
+    let total = 0;
+    let current = first.value;
     let pos = first.next;
-    let lastScale = Number.POSITIVE_INFINITY;
-    let hadScale = false;
-    while (pos < tokens.length && SCALES[tokens[pos]!] !== undefined) {
-      const s = SCALES[tokens[pos]!]!;
-      val *= s;
-      lastScale = s;
-      hadScale = true;
-      pos++;
-    }
-    if (hadScale) {
-      while (pos < tokens.length) {
-        const startPos = tokens[pos] === "and" ? pos + 1 : pos;
-        const sub = readAtom(tokens, startPos);
-        if (!sub) break;
-        let subVal = sub.value;
-        let subPos = sub.next;
-        let subScale = 1;
-        while (subPos < tokens.length && SCALES[tokens[subPos]!] !== undefined) {
-          const s = SCALES[tokens[subPos]!]!;
-          subVal *= s;
-          subScale = s;
-          subPos++;
+    let sawScale = false;
+    let prevLargeScale = Number.POSITIVE_INFINITY;
+
+    while (pos < tokens.length) {
+      const tok = tokens[pos]!;
+      if (tok === "hundred") {
+        current *= 100;
+        sawScale = true;
+        pos++;
+        continue;
+      }
+      const scale = SCALES[tok];
+      if (scale !== undefined && scale >= 1_000) {
+        if (scale < prevLargeScale) {
+          total += current * scale;
+          current = 0;
+          prevLargeScale = scale;
+          sawScale = true;
+          pos++;
+          continue;
         }
-        if (subVal < lastScale) {
-          val += subVal;
-          lastScale = subScale;
-          pos = subPos;
-        } else {
-          break;
+        break;
+      }
+      if (sawScale) {
+        const startPos = tok === "and" ? pos + 1 : pos;
+        const sub = readAtom(tokens, startPos);
+        if (sub) {
+          if (current > 0 && sub.value < 100) {
+            current += sub.value;
+            pos = sub.next;
+            continue;
+          }
+          if (current === 0 && sub.value < prevLargeScale) {
+            current = sub.value;
+            pos = sub.next;
+            continue;
+          }
         }
       }
+      break;
     }
-    out.add(val);
+
+    out.add(total + current);
     i = pos - 1;
   }
   return out;
@@ -174,7 +198,7 @@ export function readNumbers(text: string): Set<number> {
 
 /** How many negation markers `text` carries. */
 export function countNegators(text: string): number {
-  return tokenize(text).filter((t) => NEGATORS.has(t) || /.n't$/.test(t)).length;
+  return tokenizeWords(text).filter((t) => NEGATORS.has(t) || /.n't$/.test(t)).length;
 }
 
 export interface AsymmetryVerdict {

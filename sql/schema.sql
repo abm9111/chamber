@@ -85,7 +85,7 @@ CREATE INDEX IF NOT EXISTS idx_belief_source_snap ON belief_source(snapshot_hash
 
 CREATE TABLE IF NOT EXISTS citation_debt (
   id                TEXT PRIMARY KEY,
-  claim_hash        TEXT NOT NULL,           -- upsert key; kills revision-mint livelock
+  claim_hash        TEXT NOT NULL,           -- whole-claim debts leave subclaim NULL (distinct rows per commit)
   belief_id         TEXT REFERENCES belief(id), -- follows claim across revisions
   claim_text        TEXT NOT NULL,
   subclaim          TEXT,                    -- optional finer grain
@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS citation_debt (
   waived_by         TEXT CHECK (waived_by IS NULL OR waived_by IN ('human','epistemology')),
   waiver_reason     TEXT,
   source_snapshot_hash TEXT,                 -- payment pins content, not URL
-  UNIQUE (claim_hash, subclaim)
+  UNIQUE (claim_hash, subclaim)              -- deduplicates named subclaims; NULL subclaims stay distinct in SQLite
 );
 
 CREATE INDEX IF NOT EXISTS idx_debt_claim ON citation_debt(claim_hash);
@@ -180,10 +180,11 @@ CREATE TABLE IF NOT EXISTS re_evaluation_ticket (
   resolved_by       TEXT
                     CHECK (resolved_by IS NULL OR resolved_by IN (
                       'agent','epistemology','human'
-                    )),
-  UNIQUE (belief_id, cause, status) -- app soft-enforces one open per cause
+                    ))
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ticket_one_open
+  ON re_evaluation_ticket(belief_id, cause) WHERE status = 'open';
 CREATE INDEX IF NOT EXISTS idx_ticket_open
   ON re_evaluation_ticket(status) WHERE status = 'open';
 

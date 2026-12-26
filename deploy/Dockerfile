@@ -1,5 +1,5 @@
 # Minimal Chamber runtime image
-FROM node:26-bookworm-slim
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 
 # The base's own packages carry security fixes the published tag predates.
 # Without this, trivy reports 6 HIGH vulnerabilities with fixes available

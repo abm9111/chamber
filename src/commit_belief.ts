@@ -798,19 +798,15 @@ export function commitBelief(
     // buy silence: a citation the corpus cannot confirm is a gap, not support.
     if (ASSERTION.has(type) && verifiedSources.length === 0) {
       const debtId = newId("dbt");
+      // subclaim is intentionally NULL for whole-claim debts so each unsourced
+      // commit mints its own debt row (waiving one decision never grants
+      // permanent amnesty to later commits of the same claim).
       db.prepare(
         `INSERT INTO citation_debt (
            id, claim_hash, belief_id, claim_text, subclaim, blocking, status
-         ) VALUES (?, ?, ?, ?, NULL, 1, 'pending')
-         ON CONFLICT(claim_hash, subclaim) DO UPDATE SET
-           belief_id = excluded.belief_id,
-           status = CASE
-             WHEN citation_debt.status IN ('paid','waived') THEN citation_debt.status
-             ELSE 'pending'
-           END`,
+         ) VALUES (?, ?, ?, ?, NULL, 1, 'pending')`,
       ).run(debtId, hash, beliefId, text);
 
-      // If conflict path didn't insert our id, still event on claim
       emitGate(db, {
         turnId,
         gate: "debt",

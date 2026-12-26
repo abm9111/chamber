@@ -8,11 +8,13 @@ Vocab:    tokenizer.json (the vocabulary and the tokenizer settings)
 Size:     711661 bytes
 Vocab-SHA-256:  da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0
 
-Upstream: sentence-transformers/all-MiniLM-L6-v2 (quantized ONNX export)
+Upstream: Xenova/all-MiniLM-L6-v2 (quantized ONNX export of sentence-transformers/all-MiniLM-L6-v2)
 Licence:  Apache-2.0
-Revision: UNIDENTIFIED — no upstream commit/revision was recorded when these
-          weights were committed. Verify against the upstream export before
-          claiming a specific revision.
+Revision: 751bff37182d3f1213fa05d7196b954e230abad9
+          Verified against Hugging Face `Xenova/all-MiniLM-L6-v2` commit
+          `751bff37182d3f1213fa05d7196b954e230abad9`: both
+          `onnx/model_quantized.onnx` (22972370 bytes) and `tokenizer.json`
+          (711661 bytes) match the two SHA-256 digests above byte-for-byte.
 
 These weights are load-bearing: src/embedder.ts uses them for retrieval, which
 feeds the citation-pin path. An unattested artifact inside that path undercuts

@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS vector_embedding (
   model             TEXT NOT NULL,         -- e.g. local-hash-v1 | injected:model-name
   dims              INTEGER NOT NULL CHECK (dims > 0),
   -- Float32 LE bytes; length must be dims * 4
-  vector_blob       BLOB NOT NULL,
+  vector_blob       BLOB NOT NULL CHECK (length(vector_blob) = dims * 4),
   embedded_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 

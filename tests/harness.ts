@@ -304,7 +304,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 // ─── mini test runner ────────────────────────────────────────────────────────
 
@@ -23920,6 +23920,202 @@ test("pins", "a cleanup failure becomes the cause when the body error has none",
   }
   assert(caught instanceof Error, String(caught));
   assert(caught instanceof Error && caught.cause === cleanup, String(caught));
+});
+
+test("gates", "SQL schema enforces partial open ticket uniqueness, vector blob byte length, and faculty_vote FK", () => {
+  const db = freshDb();
+  const belief = commitBelief(db, {
+    text: "Schema hygiene belief for ticket and FK checks",
+    type: "observation",
+    path: "fast",
+    sources: [],
+    stakes: "routine",
+    authorFamily: "claude",
+  });
+  assert(belief.ok && belief.beliefId !== undefined, "expected observation commit to succeed");
+  const bid = belief.beliefId!;
+
+  // Multiple closed re_evaluation_ticket rows for the same (belief_id, cause) must succeed,
+  // while a second open ticket for the same (belief_id, cause) must fail with UNIQUE constraint.
+  db.prepare(
+    `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES (?, ?, 'half_life', 'renewed')`,
+  ).run("tkt_closed_1", bid);
+  db.prepare(
+    `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES (?, ?, 'half_life', 'renewed')`,
+  ).run("tkt_closed_2", bid);
+  db.prepare(
+    `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES (?, ?, 'half_life', 'open')`,
+  ).run("tkt_open_1", bid);
+  let dupOpenErr = "";
+  try {
+    db.prepare(
+      `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES (?, ?, 'half_life', 'open')`,
+    ).run("tkt_open_2", bid);
+  } catch (err) {
+    dupOpenErr = String((err as Error)?.message ?? err);
+  }
+  assert(/UNIQUE constraint failed/i.test(dupOpenErr), `expected UNIQUE constraint error, got: ${dupOpenErr}`);
+
+  // vector_embedding must reject a vector_blob whose byte length != dims * 4 and accept dims * 4.
+  db.prepare(
+    `INSERT INTO vector_document (id, source_kind, body, snapshot_hash) VALUES ('vdoc_chk', 'note', 'body', 'h1')`,
+  ).run();
+  let badBlobErr = "";
+  try {
+    db.prepare(
+      `INSERT INTO vector_embedding (document_id, model, dims, vector_blob) VALUES ('vdoc_chk', 'local-hash-v1', 4, ?)`,
+    ).run(new Uint8Array(12));
+  } catch (err) {
+    badBlobErr = String((err as Error)?.message ?? err);
+  }
+  assert(/CHECK constraint failed/i.test(badBlobErr), `expected CHECK constraint error, got: ${badBlobErr}`);
+  db.prepare(
+    `INSERT INTO vector_embedding (document_id, model, dims, vector_blob) VALUES ('vdoc_chk', 'local-hash-v1', 4, ?)`,
+  ).run(new Uint8Array(16));
+
+  // faculty_vote must enforce foreign key onto deliberation(id) and cascade on delete.
+  let badFkErr = "";
+  try {
+    db.prepare(
+      `INSERT INTO faculty_vote (id, deliberation_id, faculty, vote) VALUES ('fv_orphan', 'delib_missing', 'epistemology', 'approve')`,
+    ).run();
+  } catch (err) {
+    badFkErr = String((err as Error)?.message ?? err);
+  }
+  assert(/FOREIGN KEY constraint failed/i.test(badFkErr), `expected FOREIGN KEY constraint error, got: ${badFkErr}`);
+  db.prepare(
+    `INSERT INTO deliberation (id, subject_kind, subject_id, question) VALUES ('delib_ok', 'belief', ?, 'ok?')`,
+  ).run(bid);
+  db.prepare(
+    `INSERT INTO faculty_vote (id, deliberation_id, faculty, vote) VALUES ('fv_ok', 'delib_ok', 'epistemology', 'approve')`,
+  ).run();
+  db.prepare(`DELETE FROM deliberation WHERE id = 'delib_ok'`).run();
+  assert(
+    count(db, `SELECT COUNT(*) AS c FROM faculty_vote WHERE id = 'fv_ok'`) === 0,
+    "expected ON DELETE CASCADE to remove faculty_vote when deliberation is deleted",
+  );
+});
+
+test("gates", "openChamberDb upgrades legacy pre-constraint schemas in place while preserving existing rows", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-schema-upgrade-"));
+  const dbPath = join(dir, "legacy.sqlite");
+  try {
+    // Seed a legacy database matching pre-hygiene DDL (old UNIQUE, no blob CHECK, no faculty_vote FK).
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE belief (
+        id TEXT PRIMARY KEY, content TEXT NOT NULL, epistemic_type TEXT NOT NULL,
+        claim_hash TEXT NOT NULL, confidence REAL, half_life_seconds INTEGER,
+        expires_at TEXT, revision_of TEXT REFERENCES belief(id),
+        committed_path TEXT NOT NULL, stakes TEXT NOT NULL DEFAULT 'routine',
+        status TEXT NOT NULL DEFAULT 'active', author_family TEXT, session_id TEXT,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE TABLE re_evaluation_ticket (
+        id TEXT PRIMARY KEY, belief_id TEXT NOT NULL REFERENCES belief(id),
+        cause TEXT NOT NULL CHECK (cause IN ('half_life','defeater','source_expired','aporia_cluster')),
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','renewed','expired','revised')),
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        resolved_at TEXT, resolved_by TEXT CHECK (resolved_by IS NULL OR resolved_by IN ('agent','epistemology','human')),
+        UNIQUE (belief_id, cause, status)
+      );
+      CREATE TABLE vector_document (
+        id TEXT PRIMARY KEY, source_kind TEXT NOT NULL, source_ref TEXT, title TEXT,
+        body TEXT NOT NULL, snapshot_hash TEXT NOT NULL, metadata_json TEXT,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE TABLE vector_embedding (
+        document_id TEXT PRIMARY KEY REFERENCES vector_document(id) ON DELETE CASCADE,
+        model TEXT NOT NULL, dims INTEGER NOT NULL CHECK (dims > 0), vector_blob BLOB NOT NULL,
+        embedded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE TABLE deliberation (
+        id TEXT PRIMARY KEY, subject_kind TEXT NOT NULL, subject_id TEXT NOT NULL,
+        question TEXT NOT NULL, stakes TEXT NOT NULL DEFAULT 'routine',
+        status TEXT NOT NULL DEFAULT 'open', required_quorum INTEGER NOT NULL DEFAULT 3,
+        timeout_at TEXT, outcome TEXT,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), closed_at TEXT
+      );
+      CREATE TABLE faculty_vote (
+        id TEXT PRIMARY KEY, deliberation_id TEXT NOT NULL, faculty TEXT NOT NULL,
+        vote TEXT NOT NULL, rationale TEXT, model_family TEXT,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        UNIQUE (deliberation_id, faculty)
+      );
+      INSERT INTO belief (id, content, epistemic_type, claim_hash, committed_path)
+        VALUES ('blf_leg', 'legacy row', 'observation', 'h_leg', 'fast');
+      INSERT INTO re_evaluation_ticket (id, belief_id, cause, status)
+        VALUES ('tkt_leg_1', 'blf_leg', 'half_life', 'renewed');
+      INSERT INTO vector_document (id, source_kind, body, snapshot_hash)
+        VALUES ('vdoc_leg', 'note', 'legacy body', 'h_vleg');
+      INSERT INTO deliberation (id, subject_kind, subject_id, question)
+        VALUES ('delib_leg', 'belief', 'blf_leg', 'legacy?');
+      INSERT INTO faculty_vote (id, deliberation_id, faculty, vote)
+        VALUES ('fv_leg', 'delib_leg', 'epistemology', 'approve');
+    `);
+    legacy.prepare(
+      `INSERT INTO vector_embedding (document_id, model, dims, vector_blob) VALUES ('vdoc_leg', 'local-hash-v1', 4, ?)`,
+    ).run(new Uint8Array(16));
+    legacy.close();
+
+    const upgraded = openChamberDb(dbPath);
+    try {
+      // Existing rows preserved
+      assert(count(upgraded, `SELECT COUNT(*) AS c FROM re_evaluation_ticket WHERE id = 'tkt_leg_1'`) === 1, "legacy ticket lost");
+      assert(count(upgraded, `SELECT COUNT(*) AS c FROM vector_embedding WHERE document_id = 'vdoc_leg'`) === 1, "legacy embedding lost");
+      assert(count(upgraded, `SELECT COUNT(*) AS c FROM faculty_vote WHERE id = 'fv_leg'`) === 1, "legacy vote lost");
+
+      // Second closed ticket now allowed; second open ticket rejected
+      upgraded.prepare(
+        `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES ('tkt_leg_2', 'blf_leg', 'half_life', 'renewed')`,
+      ).run();
+      upgraded.prepare(
+        `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES ('tkt_leg_open1', 'blf_leg', 'half_life', 'open')`,
+      ).run();
+      let openErr = "";
+      try {
+        upgraded.prepare(
+          `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES ('tkt_leg_open2', 'blf_leg', 'half_life', 'open')`,
+        ).run();
+      } catch (err) {
+        openErr = String((err as Error)?.message ?? err);
+      }
+      assert(/UNIQUE constraint failed/i.test(openErr), `expected migrated UNIQUE error, got: ${openErr}`);
+
+      // Wrong-length blob now rejected
+      upgraded.prepare(
+        `INSERT INTO vector_document (id, source_kind, body, snapshot_hash) VALUES ('vdoc_leg_bad', 'note', 'b', 'hb')`,
+      ).run();
+      let blobErr = "";
+      try {
+        upgraded.prepare(
+          `INSERT INTO vector_embedding (document_id, model, dims, vector_blob) VALUES ('vdoc_leg_bad', 'local-hash-v1', 4, ?)`,
+        ).run(new Uint8Array(12));
+      } catch (err) {
+        blobErr = String((err as Error)?.message ?? err);
+      }
+      assert(/CHECK constraint failed/i.test(blobErr), `expected migrated CHECK error, got: ${blobErr}`);
+
+      // Orphan faculty_vote now rejected and ON DELETE CASCADE works
+      let fkErr = "";
+      try {
+        upgraded.prepare(
+          `INSERT INTO faculty_vote (id, deliberation_id, faculty, vote) VALUES ('fv_leg_orphan', 'no_such', 'epistemology', 'approve')`,
+        ).run();
+      } catch (err) {
+        fkErr = String((err as Error)?.message ?? err);
+      }
+      assert(/FOREIGN KEY constraint failed/i.test(fkErr), `expected migrated FK error, got: ${fkErr}`);
+      upgraded.prepare(`DELETE FROM deliberation WHERE id = 'delib_leg'`).run();
+      assert(count(upgraded, `SELECT COUNT(*) AS c FROM faculty_vote WHERE id = 'fv_leg'`) === 0, "migrated FK cascade did not fire");
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 

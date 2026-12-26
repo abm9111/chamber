@@ -72,6 +72,9 @@ const CITATION = /\[\d{1,2}\]/;
  */
 function isHeading(text: string): boolean {
   if (CITATION.test(text) || ASSERTION_VERB.test(text)) return false;
+  // A heading/label cannot end with sentence punctuation or assert currency/percentages.
+  if (/[.!?]$/.test(text.replace(/(\*\*|__)+$/, ""))) return false;
+  if (/[$€£¥₹]\s*\d|\d\s*%/.test(text)) return false;
   if (/^#{1,6}\s+\S/.test(text)) return true;
   if (/^(\*\*|__)(?:(?!\1).)+\1:?$/.test(text)) return true;
   return text.length <= 80 && text.endsWith(":");
@@ -88,10 +91,11 @@ export function classifyClaims(reply: string): ClassifiedClaim[] {
   const out: ClassifiedClaim[] = [];
   for (const text of lines) {
     if (
-      // A cited line is a claim about its source, never an aporia: "It is
-      // unknown to most that X [1]" took this branch, skipped the support
-      // check, and still rendered its pin as a source (review, 2026-09-26).
+      // A cited line or one carrying numeric facts is a claim, never an aporia:
+      // "It is unknown to most that X [1]" or "Revenue was $500M; CEO unknown."
+      // must not skip the support/strict gate.
       !CITATION.test(text) &&
+      !/\d/.test(text) &&
       /\b(i don't know|unknown|uncertain|cannot verify|aporia|no evidence)\b/i.test(
         text,
       )
@@ -100,11 +104,12 @@ export function classifyClaims(reply: string): ClassifiedClaim[] {
     } else if (isHeading(text)) {
       out.push({ kind: "heading", text });
     } else if (
-      // A line that cites a source is a claim about it, whatever else it says.
-      // Without the citation test, "As noted, X is Y [1]" was chatter: status
-      // ALLOWED, never committed, never printed — the claim skipped the gate
-      // and the rejection of its citation went nowhere.
+      // A line that cites a source, contains an assertion verb, or carries
+      // numeric figures is a claim, never chatter ("Noted: Q3 revenue is $9M"
+      // must not bypass strict mode).
       !CITATION.test(text) &&
+      !ASSERTION_VERB.test(text) &&
+      !/\d/.test(text) &&
       /\b(you said|you asked|noted|acknowledged|queued|see spend)\b/i.test(text)
     ) {
       out.push({ kind: "chatter", text });

@@ -15,16 +15,15 @@
 import type { DatabaseSync } from "node:sqlite";
 import { newId, sha256 } from "./hash.ts";
 import {
+  MERKLE_ALG,
+  MMR_ALG,
+  bagPeaks,
+  merkleParent,
   proveInclusion,
   verifyInclusionProof,
-} from "./merkle.ts";
+} from "./merkle_core.ts";
 
-export const MMR_ALG = "sha256_mmr_peaks_v1";
-
-/** Local copy to avoid depending on merkleParent export timing in cycles */
-function merkleParent(leftHex: string, rightHex: string): string {
-  return sha256(leftHex + rightHex);
-}
+export { MMR_ALG };
 
 export interface MmrPeak {
   height: number;
@@ -38,15 +37,6 @@ export interface MmrAppendResult {
   rootHash: string;
   lastSeq: number;
   peaks: MmrPeak[];
-}
-
-function bagPeaks(peakHashes: string[]): string {
-  if (peakHashes.length === 0) throw new Error("mmr: empty peaks");
-  let acc = peakHashes[0]!;
-  for (let i = 1; i < peakHashes.length; i++) {
-    acc = merkleParent(acc, peakHashes[i]!);
-  }
-  return acc;
 }
 
 function loadPeaks(db: DatabaseSync): MmrPeak[] {
@@ -289,6 +279,38 @@ export function verifyMmrInclusion(proof: ReturnType<typeof proveMmrInclusion>):
   ok: boolean;
   reason?: string;
 } {
+  if (proof.algorithm !== MMR_ALG) {
+    return { ok: false, reason: `unsupported algorithm ${proof.algorithm}` };
+  }
+  if (!Array.isArray(proof.peaks) || proof.peaks.length === 0) {
+    return { ok: false, reason: "empty peaks" };
+  }
+  if (
+    !Number.isInteger(proof.peak.height) ||
+    proof.peak.height < 0 ||
+    proof.leafSeq < proof.peak.fromSeq ||
+    proof.leafSeq > proof.peak.toSeq
+  ) {
+    return { ok: false, reason: "leafSeq outside peak bounds" };
+  }
+  if (proof.peakProof.algorithm !== MERKLE_ALG) {
+    return {
+      ok: false,
+      reason: `peakProof algorithm must be ${MERKLE_ALG}, got ${proof.peakProof.algorithm}`,
+    };
+  }
+  if (proof.peakProof.leafCount !== 2 ** proof.peak.height) {
+    return {
+      ok: false,
+      reason: `peakProof leafCount ${proof.peakProof.leafCount} != 2^${proof.peak.height}`,
+    };
+  }
+  if (proof.peakProof.rootHash !== proof.peak.hash) {
+    return { ok: false, reason: "peakProof rootHash mismatch" };
+  }
+  if (proof.peakProof.leafHash !== proof.leafHash) {
+    return { ok: false, reason: "peakProof leafHash mismatch" };
+  }
   const peakCheck = verifyInclusionProof(proof.peakProof, proof.peak.hash);
   if (!peakCheck.ok) {
     return { ok: false, reason: peakCheck.reason ?? "peak path failed" };
@@ -297,7 +319,15 @@ export function verifyMmrInclusion(proof: ReturnType<typeof proveMmrInclusion>):
   if (bag !== proof.rootHash) {
     return { ok: false, reason: "peak bag != root" };
   }
-  if (!proof.peaks.some((p) => p.hash === proof.peak.hash)) {
+  if (
+    !proof.peaks.some(
+      (p) =>
+        p.height === proof.peak.height &&
+        p.hash === proof.peak.hash &&
+        p.fromSeq === proof.peak.fromSeq &&
+        p.toSeq === proof.peak.toSeq,
+    )
+  ) {
     return { ok: false, reason: "peak not listed" };
   }
   return { ok: true };

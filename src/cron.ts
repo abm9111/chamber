@@ -19,18 +19,29 @@ export interface CronJob {
   lastStatus: string | null;
 }
 
-/** Parse simple schedules: interval:Nh / interval:Nm / cron-like "0 * * * *" (hour-ish). */
+/** Parse supported schedules: interval:Nm | interval:Nh | interval:Nd (N >= 1), hourly, daily. */
 export function computeNextRun(schedule: string, from = new Date()): Date {
-  const m = schedule.match(/^interval:(\d+)([mhd])$/i);
+  const trimmed = schedule.trim();
+  const m = trimmed.match(/^interval:(\d+)([mhd])$/i);
   if (m) {
     const n = Number(m[1]);
+    if (!Number.isInteger(n) || n <= 0) {
+      throw new Error(`cron: invalid interval "${schedule}" — multiplier must be a positive integer`);
+    }
     const unit = m[2]!.toLowerCase();
     const ms =
       unit === "m" ? n * 60_000 : unit === "h" ? n * 3_600_000 : n * 86_400_000;
     return new Date(from.getTime() + ms);
   }
-  // Default hourly
-  return new Date(from.getTime() + 3_600_000);
+  if (trimmed === "hourly" || trimmed === "0 * * * *") {
+    return new Date(from.getTime() + 3_600_000);
+  }
+  if (trimmed === "daily" || trimmed === "0 0 * * *") {
+    return new Date(from.getTime() + 86_400_000);
+  }
+  throw new Error(
+    `cron: unsupported schedule "${schedule}" — use interval:<N><m|h|d> (N >= 1), hourly, or daily`,
+  );
 }
 
 export function addCronJob(
@@ -88,18 +99,40 @@ export function runDueCronJobs(
 
   const results: { id: string; status: string }[] = [];
   for (const job of due) {
+    // Atomically advance next_run_at before invoking handler so concurrent
+    // cron runners cannot execute the same due job twice. A bad legacy schedule
+    // fails only that job instead of starving subsequent due jobs.
+    let next: string;
+    try {
+      next = computeNextRun(job.schedule, now).toISOString();
+    } catch (e) {
+      const errStatus = `error: ${String(e).slice(0, 120)}`;
+      db.prepare(
+        `UPDATE cron_job SET enabled = 0, last_status = ? WHERE id = ?`,
+      ).run(errStatus.slice(0, 200), job.id);
+      results.push({ id: job.id, status: errStatus });
+      continue;
+    }
+    const claim = db
+      .prepare(
+        `UPDATE cron_job
+         SET next_run_at = ?
+         WHERE id = ? AND enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)`,
+      )
+      .run(next, job.id, iso);
+    if (Number(claim.changes ?? 0) === 0) continue;
+
     let status: string;
     try {
       status = handler(job.prompt, job);
     } catch (e) {
       status = `error: ${String(e).slice(0, 120)}`;
     }
-    const next = computeNextRun(job.schedule, now).toISOString();
     db.prepare(
       `UPDATE cron_job
-       SET last_run_at = ?, next_run_at = ?, last_status = ?
+       SET last_run_at = ?, last_status = ?
        WHERE id = ?`,
-    ).run(iso, next, status.slice(0, 200), job.id);
+    ).run(iso, status.slice(0, 200), job.id);
     recordSpend(db, {
       channel: "cron",
       model: "cron-runner",

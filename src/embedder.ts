@@ -10,7 +10,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { jsonForTerminal } from "./terminal_text.ts";
@@ -18,7 +18,11 @@ import { jsonForTerminal } from "./terminal_text.ts";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
 const SCRIPT = join(ROOT, "scripts/embed_minilm.py");
-const MODEL = join(ROOT, "models/minilm/model_quantized.onnx");
+
+function minilmModelPath(): string {
+  const dir = process.env.CHAMBER_MINILM_DIR || join(ROOT, "models/minilm");
+  return join(dir, "model_quantized.onnx");
+}
 
 export const MINILM_MODEL = "minilm-l6-v2-q";
 export const MINILM_DIMS = 384;
@@ -78,7 +82,7 @@ export class MinilmIntegrityError extends Error {
  */
 const REFUSAL_DETAIL_MAX = 2000;
 
-function refusalDetail(stderr: string | null | undefined): string {
+export function refusalDetail(stderr: string | null | undefined): string {
   return jsonForTerminal((stderr ?? "").trim().slice(0, REFUSAL_DETAIL_MAX));
 }
 
@@ -186,8 +190,20 @@ export function weightsSignature(
  * the interpreter cannot run them must throw, because that is a broken
  * machine masquerading as a working one.
  */
+function pathPresentOrUnreadable(p: string): boolean {
+  try {
+    statSync(p);
+    return true;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    // Only ENOENT/ENOTDIR means "no model installed". EACCES, ELOOP, etc. must
+    // still invoke embed_minilm.py so it exits 3 and raises MinilmIntegrityError.
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
+
 export function minilmInstalled(): boolean {
-  return existsSync(SCRIPT) && existsSync(MODEL);
+  return pathPresentOrUnreadable(SCRIPT) && pathPresentOrUnreadable(minilmModelPath());
 }
 
 export function minilmAvailable(): boolean {
@@ -294,38 +310,70 @@ export function embedOllama(
   const base = (
     process.env.CHAMBER_OLLAMA_URL ?? "http://127.0.0.1:11434"
   ).replace(/\/$/, "");
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(`${base}/api/embeddings`);
+  } catch {
+    throw new Error(`ollama embed: invalid CHAMBER_OLLAMA_URL (${jsonForTerminal(base)})`);
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error(`ollama embed: unsupported scheme ${parsedUrl.protocol}`);
+  }
   const r = spawnSync(
     "curl",
     [
+      "-q",
       "-s",
       "-m",
       "30",
       "-X",
       "POST",
-      `${base}/api/embeddings`,
+      parsedUrl.toString(),
       "-H",
       "Content-Type: application/json",
-      "-d",
-      JSON.stringify({ model, prompt: text }),
+      "--data-binary",
+      "@-",
     ],
-    { encoding: "utf-8", maxBuffer: 16 * 1024 * 1024 },
+    {
+      encoding: "utf-8",
+      input: JSON.stringify({ model, prompt: text }),
+      maxBuffer: 16 * 1024 * 1024,
+    },
   );
-  if (r.status !== 0) {
-    throw new Error(`ollama embed failed: ${(r.stderr || r.stdout || "").slice(0, 300)}`);
+  if (r.error || r.status !== 0) {
+    throw new Error(
+      `ollama embed failed: ${jsonForTerminal((r.error?.message || r.stderr || r.stdout || "").slice(0, 300))}`,
+    );
   }
-  const data = JSON.parse(r.stdout || "{}") as { embedding?: number[] };
-  if (!data.embedding?.length) {
+  const data = JSON.parse(r.stdout || "{}") as { embedding?: unknown };
+  if (!Array.isArray(data.embedding) || data.embedding.length === 0) {
     throw new Error("ollama embed: empty embedding");
   }
-  return Float32Array.from(data.embedding);
+  const vec = new Float32Array(data.embedding.length);
+  for (let i = 0; i < data.embedding.length; i++) {
+    const v = data.embedding[i];
+    if (typeof v !== "number" || !Number.isFinite(v)) {
+      throw new Error(`ollama embed: non-finite element at index ${i}`);
+    }
+    vec[i] = v;
+  }
+  return vec;
 }
 
 function parseVector(jsonText: string): Float32Array {
-  const arr = JSON.parse(jsonText) as number[];
+  const arr = JSON.parse(jsonText) as unknown;
   if (!Array.isArray(arr) || arr.length === 0) {
     throw new Error("embedder: empty vector");
   }
-  return Float32Array.from(arr);
+  const out = new Float32Array(arr.length);
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    if (typeof v !== "number" || !Number.isFinite(v)) {
+      throw new Error(`embedder: non-finite vector element at index ${i}`);
+    }
+    out[i] = v;
+  }
+  return out;
 }
 
 /**
@@ -536,6 +584,11 @@ export function noteMinilmStderr(stderr: string): void {
 /** Truncation seen in this process, or null if nothing was truncated. */
 export function minilmTruncationSeen(): MinilmTruncation | null {
   return truncationTotals;
+}
+
+/** Clear accumulated truncation counters between independent runs. */
+export function resetMinilmTruncation(): void {
+  truncationTotals = null;
 }
 function warnMinilmFallback(err: unknown): void {
   if (minilmFallbackWarned) return;

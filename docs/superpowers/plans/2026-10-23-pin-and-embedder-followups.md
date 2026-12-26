@@ -42,15 +42,15 @@ The last command must print nothing. If it prints a file, that file changed afte
 
 **Node and dependencies.** `node --version` must be >= 23.6. The worktree has no `node_modules`: run `npm ci` once before the first gate.
 
-**Never run Chamber with the real `HOME`.** It holds a live database and the owner's `~/.local/share/chamber-release` and `~/Library/LaunchAgents`. Every `npm test`, `npm run probes` and harness run in this plan is written with `HOME=$(mktemp -d)`; keep it. The embedder tests need an interpreter with numpy, onnxruntime and tokenizers: `CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3` (an absolute path; do not write `$HOME/...` after overriding `HOME`). Never run `chamber pin` or `launchctl` against the real `HOME`; the one real-command run in this plan (Task 4, Step 7) uses a throwaway one.
+**Never run Chamber with the real `HOME`.** It holds a live database and the owner's `~/.local/share/chamber-release` and `~/Library/LaunchAgents`. Every `npm test`, `npm run probes` and harness run in this plan is written with `HOME=$(mktemp -d)`; keep it. The embedder tests need an interpreter with numpy, onnxruntime and tokenizers: `CHAMBER_PYTHON=/path/to/venv/bin/python3` (an absolute path; do not write `$HOME/...` after overriding `HOME`). Never run `chamber pin` or `launchctl` against the real `HOME`; the one real-command run in this plan (Task 4, Step 7) uses a throwaway one.
 
 **The gate, before and after.** Before the first change, and again at the end of every task, run:
 
 ```bash
 npm run typecheck
 npm run lint
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm test      # about 2.5 minutes; last line "── N/N passed · 0 failed ──"
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm run probes   # its own exit status is the gate
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm test      # about 2.5 minutes; last line "── N/N passed · 0 failed ──"
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm run probes   # its own exit status is the gate
 ```
 
 Baseline at `099e62a` on the plan author's Mac: `npm run typecheck` exit 0, `npm run lint` exit 0, `npm test` `── 645/645 passed · 0 failed ──`, `npm run probes` exit 0 (it exits 1 on a Mac only if `probes/backtest_orphan_sweep.ts` prints `>>> BROKEN`; it did not). Take your own baseline and require that every task ends with the same failing set (none). `npm test` is necessary and never sufficient: the mutation steps and the probes are the evidence a fix works.
@@ -155,7 +155,7 @@ test("release", "the repair command pin prints runs as printed, for a directory 
 Run only the release suite and read the result. Exactly these two tests must fail: the first because `shellQuote` does not exist yet, the second because the old command text is not valid shell.
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-260
 ```
 
@@ -217,7 +217,7 @@ function tagNameRefusal(tag: string): string | null {
 - [ ] **Step 3: GREEN**
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-260
 ```
 
@@ -227,7 +227,7 @@ Expected: no `[FAIL]` line, and a last line `── 80/80 passed · 0 failed ─
 
 ```bash
 npm run typecheck && npm run lint
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm test 2>&1 | grep -E 'FAIL|passed'
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm test 2>&1 | grep -E 'FAIL|passed'
 git status --short                       # only the two files below
 git add src/release_pin.ts tests/harness.ts
 git commit -m "fix: quote the directory and the tag in the repair command pin prints
@@ -252,7 +252,7 @@ Remove the quoting and run the second test. It must go red on the command itself
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A2 'FAIL|passed' | cut -c1-300
 ```
 
@@ -367,7 +367,7 @@ test("release", "a tag that moved on origin after it was pinned is refused, with
 Run the release suite. Exactly the two new tests must fail. The first fails where the refused tag's ref is still there; the second fails because the message carries no command:
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -485,7 +485,7 @@ Expected (RED):
 - [ ] **Step 3: GREEN**
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -495,7 +495,7 @@ Expected: no `[FAIL]` line, last line `── 82/82 passed · 0 failed ──`.
 
 ```bash
 npm run typecheck && npm run lint
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
 git status --short                       # only the two files below
 git add src/release_pin.ts tests/harness.ts
 git commit -m "fix: a refused pin does not leave its tag in the release checkout
@@ -528,7 +528,7 @@ Three mutations, one at a time. After each, run the block under it, read the res
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/release_pin.ts
 git diff --exit-code -- src/release_pin.ts     # prints nothing
@@ -549,7 +549,7 @@ Expected: `[FAIL] release/a refused release leaves no tag ref behind, ...` with 
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/release_pin.ts
 git diff --exit-code -- src/release_pin.ts     # prints nothing
@@ -570,7 +570,7 @@ Expected: the same first test fails, at its last section: `→ a refusal removed
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/release_pin.ts
 git diff --exit-code -- src/release_pin.ts     # prints nothing
@@ -637,7 +637,7 @@ test("release", "SCHEDULING.md puts the missing-bin refusal after the fetch, and
 Run the release suite; exactly the new test fails:
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -719,7 +719,7 @@ Only a release that has run is moved to, and only then is the plist written.
 - [ ] **Step 3: GREEN**
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -729,7 +729,7 @@ Expected: no `[FAIL]` line, last line `── 83/83 passed · 0 failed ──`. 
 
 ```bash
 npm run typecheck && npm run lint
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
 git status --short                       # only the two files below
 git add deploy/SCHEDULING.md tests/harness.ts
 git commit -m "docs: SCHEDULING.md matches the order of pin's checks and its repair command
@@ -759,7 +759,7 @@ Two refusals can only come after the fetch, because they need the tag's commit:
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- deploy/SCHEDULING.md
 git diff --exit-code -- deploy/SCHEDULING.md     # prints nothing
@@ -978,7 +978,7 @@ test("release", "chamber pin gives pinRelease the snapshot job's plist path, and
 Run the release suite. Five of the six new tests fail; the run must not stop early:
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -1338,7 +1338,7 @@ tag that has one first.
 - [ ] **Step 5: GREEN**
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -1348,7 +1348,7 @@ Expected: no `[FAIL]`, last line `── 89/89 passed · 0 failed ──`. Every
 
 ```bash
 npm run typecheck && npm run lint
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
 git status --short                       # only the four files below
 git add src/release_pin.ts src/cli.ts deploy/SCHEDULING.md tests/harness.ts
 git commit -m "feat: pin warns when the daily snapshot job is not on the release
@@ -1413,7 +1413,7 @@ Four mutations, one at a time. After each, run the block under it, read the resu
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/release_pin.ts src/cli.ts
 git diff --exit-code -- src/release_pin.ts src/cli.ts     # prints nothing
@@ -1434,7 +1434,7 @@ Expected: two failures and `── 87/89 passed · 2 failed ──`. `[FAIL] rel
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/release_pin.ts src/cli.ts
 git diff --exit-code -- src/release_pin.ts src/cli.ts     # prints nothing
@@ -1456,7 +1456,7 @@ Expected: one failure and `── 88/89 passed · 1 failed ──`: `[FAIL] rele
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/release_pin.ts src/cli.ts
 git diff --exit-code -- src/release_pin.ts src/cli.ts     # prints nothing
@@ -1476,7 +1476,7 @@ Expected: two failures and `── 87/89 passed · 2 failed ──`: `[FAIL] rel
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=release 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/release_pin.ts src/cli.ts
 git diff --exit-code -- src/release_pin.ts src/cli.ts     # prints nothing
@@ -1548,7 +1548,7 @@ above. The original line keeps its name and still means the weights.
 The original script reads only the `SHA-256:` line, so it must still pass its checks with the new file. This is the backward-readability claim, tested before anything else changes:
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -1944,7 +1944,7 @@ test("config", "an ingest with refused MiniLM weights stops, writes no hash vect
 Run the config suite. The script is unchanged, so it still looks for a `VERSION` inside the directory `CHAMBER_MINILM_DIR` names, which the helpers no longer write: seven tests fail, each for the reason that the old rule is the thing under test.
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -2171,7 +2171,7 @@ def verify_weights() -> None:
 - [ ] **Step 4: GREEN**
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -2181,8 +2181,8 @@ Expected: no `[FAIL]` line and `0 failed` in the last line.
 
 ```bash
 npm run typecheck && npm run lint
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm run probes; echo "probes exit $?"
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm run probes; echo "probes exit $?"
 git status --short                       # only the three files below
 git add models/minilm/VERSION scripts/embed_minilm.py tests/harness.ts
 git commit -m "fix: VERSION covers tokenizer.json and always comes from the installed package
@@ -2217,7 +2217,7 @@ VERSION_PATH = MODEL_DIR / "VERSION"
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- scripts/embed_minilm.py
 git diff --exit-code -- scripts/embed_minilm.py     # prints nothing
@@ -2237,7 +2237,7 @@ Expected: six failures and `── 57/63 passed · 6 failed ──`. The one tha
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- scripts/embed_minilm.py
 git diff --exit-code -- scripts/embed_minilm.py     # prints nothing
@@ -2338,7 +2338,7 @@ test("config", "the model and tokenizer that load are the bytes that were hashed
 Run the config suite. Exactly the new test fails, because the unchanged script opens the replaced files:
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-400
 ```
 
@@ -2533,7 +2533,7 @@ def _load() -> tuple[ort.InferenceSession, Tokenizer]:
 - [ ] **Step 3: GREEN**
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-400
 ```
 
@@ -2543,8 +2543,8 @@ Expected: no `[FAIL]` line, last line `── 64/64 passed · 0 failed ──`. 
 
 ```bash
 npm run typecheck && npm run lint
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm run probes; echo "probes exit $?"
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm run probes; echo "probes exit $?"
 git status --short                       # only the two files below
 git add scripts/embed_minilm.py tests/harness.ts
 git commit -m "fix: the embedder loads the bytes it hashed
@@ -2576,7 +2576,7 @@ Three mutations, one at a time. After each, run the block under it, read the res
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-400
 git checkout -- scripts/embed_minilm.py
 git diff --exit-code -- scripts/embed_minilm.py     # prints nothing
@@ -2597,7 +2597,7 @@ Expected: one failure and `── 63/64 passed · 1 failed ──`: `[FAIL] conf
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-400
 git checkout -- scripts/embed_minilm.py
 git diff --exit-code -- scripts/embed_minilm.py     # prints nothing
@@ -2618,7 +2618,7 @@ Expected: the same one failure (`63/64`), with a traceback that ends in the toke
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-400
 git checkout -- scripts/embed_minilm.py
 git diff --exit-code -- scripts/embed_minilm.py     # prints nothing
@@ -2636,7 +2636,7 @@ mkdir -p "$T/old/scripts" "$T/old/models"
 git show HEAD~1:scripts/embed_minilm.py > "$T/old/scripts/embed_minilm.py"
 ln -s "$PWD/models/minilm" "$T/old/models/minilm"
 printf '%s\n' '["a sentence", "a longer sentence about refund windows and copper wire", "'"$(printf 'word %.0s' $(seq 1 400))"'"]' > "$T/in.json"
-PY=/Users/shadow/frida-env/bin/python3
+PY=/path/to/venv/bin/python3
 HOME=$(mktemp -d) $PY "$T/old/scripts/embed_minilm.py" --json - < "$T/in.json" > "$T/old.out" 2>/dev/null
 HOME=$(mktemp -d) $PY scripts/embed_minilm.py --json - < "$T/in.json" > "$T/new.out" 2>/dev/null
 cmp "$T/old.out" "$T/new.out" && echo "identical vectors"; wc -c "$T/old.out" "$T/new.out" | head -2
@@ -2869,7 +2869,7 @@ test("config", "a tokenizer refusal the probe remembers is cleared by putting th
 Run the config suite. Four tests fail: the three above (the first on the missing export, the other two because an unchanged refusal is returned forever) and the rewritten message test:
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -3040,7 +3040,7 @@ export function weightsSignature(
 - [ ] **Step 3: GREEN**
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -3050,8 +3050,8 @@ Expected: no `[FAIL]` line, last line `── 67/67 passed · 0 failed ──` (
 
 ```bash
 npm run typecheck && npm run lint
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm run probes; echo "probes exit $?"
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm run probes; echo "probes exit $?"
 git status --short                       # only the two files below
 git add src/embedder.ts tests/harness.ts
 git commit -m "fix: a remembered weights refusal is asked again when the files change
@@ -3085,7 +3085,7 @@ Three mutations, one at a time. After each, run the block under it, read the res
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/embedder.ts
 git diff --exit-code -- src/embedder.ts     # prints nothing
@@ -3106,7 +3106,7 @@ Expected: two failures and `── 65/67 passed · 2 failed ──`: `[FAIL] con
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/embedder.ts
 git diff --exit-code -- src/embedder.ts     # prints nothing
@@ -3127,7 +3127,7 @@ Expected: two failures and `── 65/67 passed · 2 failed ──`: `[FAIL] con
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/embedder.ts
 git diff --exit-code -- src/embedder.ts     # prints nothing
@@ -3148,7 +3148,7 @@ Expected: one failure and `── 66/67 passed · 1 failed ──`: `[FAIL] conf
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- src/embedder.ts
 git diff --exit-code -- src/embedder.ts     # prints nothing
@@ -3227,7 +3227,7 @@ test("config", "the docs and the changelog describe the pin and embedder follow-
 Run the config suite. Exactly the new test fails:
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -3345,7 +3345,7 @@ back; no other path caches a refusal.
 - [ ] **Step 4: GREEN**
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 ```
 
@@ -3355,8 +3355,8 @@ Expected: no `[FAIL]`, last line `── 68/68 passed · 0 failed ──`.
 
 ```bash
 npm run typecheck && npm run lint
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm run probes; echo "probes exit $?"
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm test 2>&1 | grep -E -A1 'FAIL|passed'
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm run probes; echo "probes exit $?"
 git status --short                       # only the three files below
 git add CHANGELOG.md docs/KNOWN_LIMITATIONS.md tests/harness.ts
 git commit -m "docs: changelog and limitations entry for the pin and embedder follow-ups
@@ -3381,7 +3381,7 @@ back; no other path caches a refusal. A long-running process keeps it until it i
 ```
 
 ```bash
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 \
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 \
   node --experimental-strip-types tests/harness.ts --suite=config 2>&1 | grep -E -A1 'FAIL|passed' | cut -c1-300
 git checkout -- docs/KNOWN_LIMITATIONS.md
 git diff --exit-code -- docs/KNOWN_LIMITATIONS.md     # prints nothing
@@ -3401,8 +3401,8 @@ After Task 8, from the worktree root, report these and stop. Do not push; the ow
 git log --oneline origin/main..HEAD            # eight commits, one per task
 git diff --stat origin/main..HEAD | tail -3
 npm run typecheck && npm run lint               # then the two below, each read to its own last line
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm test
-HOME=$(mktemp -d) CHAMBER_PYTHON=/Users/shadow/frida-env/bin/python3 npm run probes; echo "probes exit $?"
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm test
+HOME=$(mktemp -d) CHAMBER_PYTHON=/path/to/venv/bin/python3 npm run probes; echo "probes exit $?"
 ```
 
 In the report, list: which steps were `NOT RUN` and why; the baseline-versus-final gate lines; every mutation and the red message it produced; and the things the owner may want to act on, which are the plain-language open questions in "Findings from the replay" below (the `Vocab-SHA-256` label, the first real `chamber pin` after Task 4 on the owner's Mac, and what a `chamber mcp` that is already running does when this ships).

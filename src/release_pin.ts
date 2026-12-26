@@ -541,8 +541,8 @@ function existingCheckoutRefusal(dir: string, originUrl: string): string | null 
   if (!isCheckoutRoot(dir)) return `${dir} exists and is not a git checkout; left alone`;
   const origin = git(dir, ["remote", "get-url", "origin"]);
   if (!origin.ok || origin.out !== originUrl) {
-    const found = origin.ok ? redactUserinfo(origin.out) : "no origin";
-    return `${dir} fetches from ${found}, not ${redactUserinfo(originUrl)}; left alone`;
+    const found = origin.ok ? jsonForTerminal(redactUserinfo(origin.out)) : "no origin";
+    return `${dir} fetches from ${found}, not ${jsonForTerminal(redactUserinfo(originUrl))}; left alone`;
   }
   // dist/ is gitignored, so no tag provides it, and bin/chamber.js runs
   // dist/cli.js instead of the tag's src/ whenever it exists.
@@ -552,7 +552,7 @@ function existingCheckoutRefusal(dir: string, originUrl: string): string | null 
   const status = git(dir, ["status", "--porcelain", "--untracked-files=no"]);
   if (!status.ok) return status.message;
   if (status.out !== "") {
-    return `${dir} has tracked changes; pin does not reset or clean it:\n${status.out}`;
+    return `${dir} has tracked changes; pin does not reset or clean it:\n${jsonForTerminal(status.out)}`;
   }
   return null;
 }
@@ -837,7 +837,7 @@ function pinAgent(plistPath: string, launchctl: Launchctl, out: string[], err: s
   if (wasLoaded) {
     const unload = launchctl(["unload", plistPath]);
     if (unload.status !== 0) {
-      err.push(`chamber pin: launchctl unload failed (${unload.status}): ${unload.stderr.trim()}`);
+      err.push(`chamber pin: launchctl unload failed (${unload.status}): ${jsonForTerminal(unload.stderr.trim())}`);
       return 1;
     }
     if (launchctl(["list", JOB_LABEL]).status === 0) {
@@ -848,7 +848,7 @@ function pinAgent(plistPath: string, launchctl: Launchctl, out: string[], err: s
   }
   const load = launchctl(["load", plistPath]);
   if (load.status !== 0) {
-    err.push(`chamber pin: launchctl load failed (${load.status}): ${load.stderr.trim()}`);
+    err.push(`chamber pin: launchctl load failed (${load.status}): ${jsonForTerminal(load.stderr.trim())}`);
     if (wasLoaded) {
       err.push(
         `chamber pin: the agent is now unloaded and will not run at 08:30; load it with: launchctl load ${plist}`,
@@ -985,7 +985,7 @@ function proveReleaseRuns(releaseDir: string, env: NodeJS.ProcessEnv, timeoutMs:
   if (printed !== version) {
     return {
       ok: false,
-      reason: `--version printed ${JSON.stringify(printed.slice(0, 80))}, but its package.json says ${JSON.stringify(version)}`,
+      reason: `--version printed ${jsonForTerminal(printed.slice(0, 80))}, but its package.json says ${jsonForTerminal(version)}`,
     };
   }
   return { ok: true, version };
@@ -1096,7 +1096,7 @@ export function pinRelease(opts: PinOptions): PinOutcome {
       ? `${opts.releaseDir} is already on ${opts.tag} (${short})`
       : `${opts.releaseDir} is on ${opts.tag} (${short})`,
   );
-  out.push(`the release runs: node bin/chamber.js --version printed ${version} (tried in a throwaway clone before the checkout moved)`);
+  out.push(`the release runs: node bin/chamber.js --version printed ${jsonForTerminal(version).slice(1, -1)} (tried in a throwaway clone before the checkout moved)`);
   // A pin that worked says if the snapshot job is not on this release. A pin
   // that failed says nothing about it: the checkout may not have moved.
   const noteSnapshot = (): void => {

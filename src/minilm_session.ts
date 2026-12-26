@@ -1,7 +1,15 @@
 import { MessageChannel, Worker, receiveMessageOnPort, type MessagePort } from "node:worker_threads";
-import { minilmServeCommand, noteMinilmStderr } from "./embedder.ts";
+import {
+  MINILM_WEIGHTS_REFUSED_EXIT,
+  MinilmIntegrityError,
+  minilmServeCommand,
+  noteMinilmStderr,
+  refusalDetail,
+} from "./embedder.ts";
+import { jsonForTerminal } from "./terminal_text.ts";
 
 const REPLY_LIMIT = 64 * 1024 * 1024;
+const STDERR_LIMIT = 64 * 1024;
 const SEND_TIMEOUT_MS = 180_000;
 const STOP_WAIT_MS = 2_000;
 const ROUNDTRIP_MS = 10_000;
@@ -14,6 +22,7 @@ export interface MinilmSession {
 }
 
 interface WorkerReply {
+  reqId?: number;
   ok?: boolean;
   vectors?: number[][];
   stderr?: string;
@@ -28,6 +37,7 @@ const WORKER_SOURCE = String.raw`
 const { parentPort } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
 const REPLY_LIMIT = ${REPLY_LIMIT};
+const STDERR_LIMIT = ${STDERR_LIMIT};
 const STOP_WAIT_MS = ${STOP_WAIT_MS};
 let port = null;
 let flag = null;
@@ -39,7 +49,15 @@ let stdout = "";
 let stderrPending = "";
 const states = new WeakMap();
 
-function reply(message) {
+function appendStderr(chunk) {
+  stderrPending += chunk;
+  if (stderrPending.length > STDERR_LIMIT) {
+    stderrPending = stderrPending.slice(-STDERR_LIMIT);
+  }
+}
+
+function reply(message, reqId) {
+  message.reqId = reqId || 0;
   message.stderr = (message.stderr || "") + stderrPending;
   stderrPending = "";
   port.postMessage(message);
@@ -68,8 +86,9 @@ function drained(target) {
 
 function finishRequest(target, message) {
   if (!request || request.target !== target) return;
+  const reqId = request.reqId;
   request = null;
-  reply(message);
+  reply(message, reqId);
 }
 
 function detachChild(target) {
@@ -146,7 +165,7 @@ function bind(target) {
   });
   target.stderr.on("data", (chunk) => {
     if (owner !== target) return;
-    stderrPending += chunk;
+    appendStderr(chunk);
   });
   let drainTimer = null;
   let gone = false;
@@ -163,8 +182,8 @@ function bind(target) {
     }
     const note = state.reason || (state.stdoutLost && code === null ? "embed_minilm: stdout closed" : "");
     if (note) {
-      if (stderrPending && !stderrPending.endsWith("\n")) stderrPending += "\n";
-      stderrPending += note;
+      if (stderrPending && !stderrPending.endsWith("\n")) appendStderr("\n");
+      appendStderr(note);
     }
     finishRequest(target, { ok: false, status: code, gone: code === 0 && !note });
   };
@@ -177,7 +196,7 @@ function bind(target) {
   target.on("error", (err) => {
     if (!isCurrent(target)) return;
     detachChild(target);
-    stderrPending += String(err);
+    appendStderr(String(err));
     finishRequest(target, { ok: false, status: null });
   });
 }
@@ -216,6 +235,7 @@ parentPort.on("message", (msg) => {
     Atomics.notify(flag, 0, 1);
     return;
   }
+  const reqId = msg.reqId || 0;
   if (msg.op === "start") {
     try {
       if (child) {
@@ -226,7 +246,7 @@ parentPort.on("message", (msg) => {
           child.signalCode === null &&
           !(state && state.stdoutEnded)
         ) {
-          reply({ ok: true, alive: true });
+          reply({ ok: true, alive: true }, reqId);
           return;
         }
         killChild(child);
@@ -239,18 +259,18 @@ parentPort.on("message", (msg) => {
       const onSpawn = () => {
         target.removeListener("error", onError);
         bind(target);
-        reply({ ok: true, alive: true });
+        reply({ ok: true, alive: true }, reqId);
       };
       const onError = (err) => {
         target.removeListener("spawn", onSpawn);
         stderrPending += String(err);
-        reply({ ok: false, status: null });
+        reply({ ok: false, status: null }, reqId);
       };
       target.once("spawn", onSpawn);
       target.once("error", onError);
     } catch (err) {
       stderrPending += String(err);
-      reply({ ok: false, status: null });
+      reply({ ok: false, status: null }, reqId);
     }
     return;
   }
@@ -258,11 +278,11 @@ parentPort.on("message", (msg) => {
     const state = child && states.get(child);
     if (state && state.stdoutEnded) killChild(child);
     if (!child) {
-      reply({ ok: false, status: null, gone: true });
+      reply({ ok: false, status: null, gone: true }, reqId);
       return;
     }
     const target = child;
-    request = { target, vectors: null };
+    request = { target, vectors: null, reqId };
     try {
       target.stdin.write(msg.payload + "\n");
     } catch (err) {
@@ -272,14 +292,14 @@ parentPort.on("message", (msg) => {
     return;
   }
   if (msg.op === "stop") {
-    stopChild().then(() => reply({ ok: true })).catch((err) => {
-      reply({ ok: false, status: null, error: String(err) });
+    stopChild().then(() => reply({ ok: true }, reqId)).catch((err) => {
+      reply({ ok: false, status: null, error: String(err) }, reqId);
     });
     return;
   }
   if (msg.op === "close") {
-    closeChild().then(() => reply({ ok: true })).catch((err) => {
-      reply({ ok: false, error: String(err) });
+    closeChild().then(() => reply({ ok: true }, reqId)).catch((err) => {
+      reply({ ok: false, error: String(err) }, reqId);
     });
   }
 });
@@ -287,7 +307,12 @@ parentPort.on("message", (msg) => {
 `.trim();
 
 function failed(status: number | null, stderr: string): Error {
-  return new Error(`embed_minilm failed (${status}): ${stderr.slice(-400)}`);
+  if (status === MINILM_WEIGHTS_REFUSED_EXIT) {
+    return new MinilmIntegrityError(refusalDetail(stderr));
+  }
+  return new Error(
+    `embed_minilm failed (${status}): ${jsonForTerminal(stderr.slice(-400))}`,
+  );
 }
 
 export function createMinilmSession(opts?: { command?: string[] }): MinilmSession {
@@ -302,6 +327,7 @@ export function createMinilmSession(opts?: { command?: string[] }): MinilmSessio
   let replied = false;
   let started = 0;
   let restartsUsed = 0;
+  let nextReqId = 1;
   const session: MinilmSession = {
     cleanupError: undefined,
     send(payload) {
@@ -323,6 +349,11 @@ export function createMinilmSession(opts?: { command?: string[] }): MinilmSessio
         if (late !== "timed-out") {
           const trailed = takeMessage();
           if (trailed.stderr) noteMinilmStderr(trailed.stderr);
+        } else {
+          dead = true;
+          const w = worker;
+          worker = undefined;
+          void w.terminate();
         }
         session.cleanupError ??= new Error("embed_minilm: stop timed out");
       } else {
@@ -385,13 +416,25 @@ export function createMinilmSession(opts?: { command?: string[] }): MinilmSessio
     return got.message as WorkerReply;
   }
 
-  function roundtrip(message: object, timeoutMs: number): WorkerReply & { timeout?: boolean } {
+  function roundtrip(
+    message: Record<string, unknown>,
+    timeoutMs: number,
+  ): WorkerReply & { timeout?: boolean } {
     ensureWorker();
+    const reqId = nextReqId++;
     Atomics.store(flag!, 0, 0);
-    worker!.postMessage(message);
+    worker!.postMessage({ ...message, reqId });
     const status = Atomics.wait(flag!, 0, 0, timeoutMs);
     if (status === "timed-out") return { timeout: true };
-    return takeMessage();
+    const got = takeMessage();
+    if (got.reqId !== undefined && got.reqId !== reqId) {
+      dead = true;
+      const w = worker;
+      worker = undefined;
+      void w?.terminate();
+      throw failed(null, `protocol desync: expected reqId ${reqId}, got ${got.reqId}`);
+    }
+    return got;
   }
 
   function startChild(): void {
@@ -407,6 +450,11 @@ export function createMinilmSession(opts?: { command?: string[] }): MinilmSessio
     const msg = roundtrip({ op: "start", command }, ROUNDTRIP_MS);
     if (msg.timeout || msg.ok === false) {
       dead = true;
+      if (msg.timeout) {
+        const w = worker;
+        worker = undefined;
+        void w?.terminate();
+      }
       throw failed(msg.status ?? null, `${msg.stderr || ""}${msg.error || ""}`);
     }
     if (msg.stderr) noteMinilmStderr(msg.stderr);
@@ -430,6 +478,13 @@ export function createMinilmSession(opts?: { command?: string[] }): MinilmSessio
       if (late !== "timed-out") {
         const trailed = takeMessage();
         if (trailed.stderr) noteMinilmStderr(trailed.stderr);
+      } else {
+        // Unrecovered timeout: terminate the worker and drop the handle so
+        // close() does not stall waiting on a dead worker.
+        dead = true;
+        const w = worker;
+        worker = undefined;
+        void w?.terminate();
       }
       childAlive = false;
       if (!replied) dead = true;

@@ -42,7 +42,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -74,21 +74,38 @@ function put(
   return { id, snapshotHash: row.snapshot_hash };
 }
 
-function runVerify(dbPath: string): { code: number | null; out: string } {
+function runVerify(dbPath: string): { code: number | null; out: string; error?: string } {
   const r = spawnSync(
     process.execPath,
     ["--experimental-strip-types", CLI, "verify"],
-    { encoding: "utf8", env: { ...process.env, CHAMBER_DB: dbPath }, timeout: 60_000 },
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        CHAMBER_DB: dbPath,
+        CHAMBER_CONFIG: join(dirname(dbPath), "config.json"),
+      },
+      timeout: 60_000,
+    },
   );
-  return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+  return {
+    code: r.status,
+    out: `${r.stdout ?? ""}${r.stderr ?? ""}`,
+    error: r.error?.message,
+  };
 }
 
-function freshPath(tag: string): string {
-  return join(mkdtempSync(join(tmpdir(), `chamber-reloc-${tag}-`)), "p.sqlite");
+function freshDir(tag: string): string {
+  return mkdtempSync(join(tmpdir(), `chamber-reloc-${tag}-`));
 }
 
+const dirA = freshDir("a");
+const dirB = freshDir("b");
+const pathA = join(dirA, "p.sqlite");
+const pathB = join(dirB, "p.sqlite");
+
+try {
 // ── Scenario A: a pure relocation must not fail the run ──────────────────────
-const pathA = freshPath("a");
 {
   const db = openChamberDb(pathA);
   const pinned = put(db, "board.md#p0", "Board › Now", "the decision of record");
@@ -101,8 +118,7 @@ const pathA = freshPath("a");
     requireVerifiedSupport: true,
   });
   if (!committed.ok) {
-    console.error("probe setup failed: commit refused", JSON.stringify(committed));
-    process.exit(1);
+    throw new Error(`probe setup failed: commit refused ${JSON.stringify(committed)}`);
   }
   // A section is inserted at the top; the pinned passage shifts down intact.
   put(db, "board.md#p0", "Board › New", "a section inserted above everything");
@@ -111,7 +127,6 @@ const pathA = freshPath("a");
 const a = runVerify(pathA);
 
 // ── Scenario B: the same shift, plus one genuinely edited passage ────────────
-const pathB = freshPath("b");
 {
   const db = openChamberDb(pathB);
   const moved = put(db, "board.md#p0", "Board › Now", "the decision of record");
@@ -129,8 +144,7 @@ const pathB = freshPath("b");
       requireVerifiedSupport: true,
     });
     if (!r.ok) {
-      console.error("probe setup failed: commit refused", JSON.stringify(r));
-      process.exit(1);
+      throw new Error(`probe setup failed: commit refused ${JSON.stringify(r)}`);
     }
   }
   put(db, "board.md#p0", "Board › New", "a section inserted above everything");
@@ -156,7 +170,11 @@ console.log(b.out.trim());
 console.log(`exit: ${b.code}`);
 
 const aSaysMoved = /new position in the same file/.test(a.out);
+const bSaysMoved = /new position in the same file/.test(b.out);
+const bNamesDrift = /policy\.md#p0/.test(b.out) && /hash_mismatch/.test(b.out);
 const failures: string[] = [];
+if (a.error) failures.push(`A: CLI spawn error: ${a.error}`);
+if (b.error) failures.push(`B: CLI spawn error: ${b.error}`);
 if (a.code !== 0) {
   failures.push(`A: a moved-but-intact passage failed the run (exit ${a.code}); every top-of-note edit would break CI`);
 }
@@ -166,10 +184,20 @@ if (!aSaysMoved) {
 if (b.code !== 1) {
   failures.push(`B: real drift alongside a relocation did NOT fail the run (exit ${b.code}) — the rescue is swallowing genuine evidence loss`);
 }
+if (!bSaysMoved) {
+  failures.push("B: board.md relocation was not reported (exit 1 may be a crash or broken relocation rescue)");
+}
+if (!bNamesDrift) {
+  failures.push("B: genuine drift on policy.md#p0 (hash_mismatch) was not named in verify output");
+}
 
 console.log(
   failures.length > 0
     ? `\n>>> BROKEN CONTRACT\n${failures.map((f) => `    - ${f}`).join("\n")}`
     : "\n>>> relocation exit contract holds: moves do not fail the run, real drift still does",
 );
-process.exit(failures.length > 0 ? 1 : 0);
+process.exitCode = failures.length > 0 ? 1 : 0;
+} finally {
+  rmSync(dirA, { recursive: true, force: true });
+  rmSync(dirB, { recursive: true, force: true });
+}

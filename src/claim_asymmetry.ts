@@ -74,7 +74,14 @@ const NEGATORS = new Set([
  * it into "isn" and "t" would silently drop every contracted negation, which is
  * most of them in ordinary prose.
  */
-function tokenize(text: string): string[] {
+const SCALES: Readonly<Record<string, number>> = {
+  hundred: 100,
+  thousand: 1_000,
+  million: 1_000_000,
+  billion: 1_000_000_000,
+};
+
+function tokenizeWords(text: string): string[] {
   return text
     .toLowerCase()
     .replace(/[‘’]/g, "'")
@@ -82,49 +89,116 @@ function tokenize(text: string): string[] {
     .filter(Boolean);
 }
 
+function tokenizeNumbers(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[‘’]/g, "'")
+    // Collapse thousands separators (1,000 -> 1000) before splitting on non-alnum.
+    .replace(/(\d),(?=\d{3}(?!\d))/g, "$1")
+    .split(/[^a-z0-9'.]+/)
+    .flatMap((t) => {
+      const trimmed = t.replace(/^\.+|\.+$/g, "");
+      if (!trimmed) return [];
+      // Preserve single-decimal numbers ("1.5"); split versions/dotted identifiers ("1.5.2", "note.3").
+      if (/^\d+\.\d+$/.test(trimmed)) return [trimmed];
+      return trimmed.split(".").filter(Boolean);
+    });
+}
+
+function readAtom(
+  tokens: readonly string[],
+  idx: number,
+): { value: number; next: number } | null {
+  const t = tokens[idx];
+  if (t === undefined) return null;
+  if (/^\d+(?:\.\d+)?$/.test(t)) {
+    return { value: Number(t), next: idx + 1 };
+  }
+  if (TENS[t] !== undefined) {
+    const tens = TENS[t]!;
+    const next = tokens[idx + 1];
+    const unit = next === undefined ? undefined : UNITS[next];
+    // "seventy two" is one number; "seventy days" is not.
+    if (unit !== undefined && unit >= 1 && unit <= 9) {
+      return { value: tens + unit, next: idx + 2 };
+    }
+    return { value: tens, next: idx + 1 };
+  }
+  if (UNITS[t] !== undefined) {
+    return { value: UNITS[t]!, next: idx + 1 };
+  }
+  return null;
+}
+
 /**
  * Every number in `text`, as a set of values.
  *
  * Digits and number words normalise to the same value, so "30 days" and "thirty
  * days" agree rather than reading as a swap. Adjacent tens-then-unit pairs fold
- * ("seventy two" → 72), which covers the hyphenated compounds a policy note
- * actually contains.
- *
- * It does not parse "a hundred and five", decimals, or ordinals. Those return
- * their parts or nothing, and the only consequence is that this check declines
- * to fire — which leaves the gate exactly where it was.
+ * ("seventy two" → 72), decimals and thousands commas stay intact ("1.5 thousand"
+ * → 1500, "1,000" → 1000), and compound scale phrases fold ("two hundred and
+ * fifty thousand" → 250000, "two million three hundred" → 2000300).
  */
 export function readNumbers(text: string): Set<number> {
-  const tokens = tokenize(text);
+  const tokens = tokenizeNumbers(text);
   const out = new Set<number>();
   for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i]!;
-    if (/^\d+$/.test(t)) {
-      out.add(Number(t));
-      continue;
-    }
-    const tens = TENS[t];
-    if (tens !== undefined) {
-      const next = tokens[i + 1];
-      const unit = next === undefined ? undefined : UNITS[next];
-      // "seventy two" is one number; "seventy days" is not.
-      if (unit !== undefined && unit >= 1 && unit <= 9) {
-        out.add(tens + unit);
-        i++;
-      } else {
-        out.add(tens);
+    const first = readAtom(tokens, i);
+    if (!first) continue;
+    let total = 0;
+    let current = first.value;
+    let pos = first.next;
+    let sawScale = false;
+    let prevLargeScale = Number.POSITIVE_INFINITY;
+
+    while (pos < tokens.length) {
+      const tok = tokens[pos]!;
+      if (tok === "hundred") {
+        current *= 100;
+        sawScale = true;
+        pos++;
+        continue;
       }
-      continue;
+      const scale = SCALES[tok];
+      if (scale !== undefined && scale >= 1_000) {
+        if (scale < prevLargeScale) {
+          total += current * scale;
+          current = 0;
+          prevLargeScale = scale;
+          sawScale = true;
+          pos++;
+          continue;
+        }
+        break;
+      }
+      if (sawScale) {
+        const startPos = tok === "and" ? pos + 1 : pos;
+        const sub = readAtom(tokens, startPos);
+        if (sub) {
+          if (current > 0 && sub.value < 100) {
+            current += sub.value;
+            pos = sub.next;
+            continue;
+          }
+          if (current === 0 && sub.value < prevLargeScale) {
+            current = sub.value;
+            pos = sub.next;
+            continue;
+          }
+        }
+      }
+      break;
     }
-    const unit = UNITS[t];
-    if (unit !== undefined) out.add(unit);
+
+    out.add(total + current);
+    i = pos - 1;
   }
   return out;
 }
 
 /** How many negation markers `text` carries. */
 export function countNegators(text: string): number {
-  return tokenize(text).filter((t) => NEGATORS.has(t) || /.n't$/.test(t)).length;
+  return tokenizeWords(text).filter((t) => NEGATORS.has(t) || /.n't$/.test(t)).length;
 }
 
 export interface AsymmetryVerdict {

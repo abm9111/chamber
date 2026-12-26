@@ -264,13 +264,16 @@ export function proposeDebtPayment(
 
       const auto =
         opts.autoPay === true || process.env.CHAMBER_AUTO_PAY_DEBT === "1";
-      const strong = best.score >= 0.35;
+      // Score `strong` against the best *verified/attached* hit, never a rejected one,
+      // and require a belief_id so a real `belief_source` pin row was actually written.
+      const attachedSet = new Set(attached);
+      const bestAttached = hits.find((h) => attachedSet.has(h.documentId));
+      const strong = bestAttached !== undefined && bestAttached.score >= 0.35;
 
       // Auto-pay closes a debt without a human ever looking, so it must be backed
-      // by a pin that verified — not merely by a similarity score. Retrieval
-      // proximity is not warrant (see the module header); a debt marked `paid` with
-      // zero stored evidence is the gate lying about itself.
-      if (auto && strong && attached.length > 0) {
+      // by a persisted belief_source pin row — never merely a similarity score or
+      // an orphan debt with belief_id IS NULL.
+      if (auto && strong && debt.belief_id && attached.length > 0) {
         db.prepare(
           `UPDATE citation_debt
            SET status = 'paid', paid_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -284,8 +287,8 @@ export function proposeDebtPayment(
           debt.id,
           JSON.stringify({
             mode: "auto_pay",
-            score: best.score,
-            doc: best.documentId,
+            score: bestAttached.score,
+            doc: bestAttached.documentId,
             pins: attached,
           }),
         );
@@ -294,7 +297,7 @@ export function proposeDebtPayment(
           claimText: debt.claim_text,
           hits,
           status: "paid",
-          reason: `auto-paid via ${best.title ?? best.documentId} score=${best.score.toFixed(3)}`,
+          reason: `auto-paid via ${bestAttached.title ?? bestAttached.documentId} score=${bestAttached.score.toFixed(3)}`,
           attached,
           rejected,
         };
@@ -363,26 +366,43 @@ export function waiveDebt(
   if (!reason.trim()) {
     throw new Error("waiving a debt requires a reason — it is the whole record");
   }
-  const r = db
-    .prepare(
-      `UPDATE citation_debt
-       SET status = 'waived',
-           waived_by = ?,
-           paid_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-       WHERE id = ? AND status IN ('pending','proposed_paid')`,
-    )
-    .run(by, debtId);
-  if (Number(r.changes ?? 0) < 1) return false;
+  const ownTx = !db.isTransaction;
+  if (ownTx) db.exec("BEGIN IMMEDIATE");
+  try {
+    const r = db
+      .prepare(
+        `UPDATE citation_debt
+         SET status = 'waived',
+             waived_by = ?,
+             paid_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id = ? AND status IN ('pending','proposed_paid')`,
+      )
+      .run(by, debtId);
+    if (Number(r.changes ?? 0) < 1) {
+      if (ownTx) db.exec("ROLLBACK");
+      return false;
+    }
 
-  appendAudit(db, {
-    category: "gate",
-    action: "debt:waived",
-    actor: by,
-    subjectKind: "debt",
-    subjectId: debtId,
-    detail: { reason, waived_by: by },
-  });
-  return true;
+    appendAudit(db, {
+      category: "gate",
+      action: "debt:waived",
+      actor: by,
+      subjectKind: "debt",
+      subjectId: debtId,
+      detail: { reason, waived_by: by },
+    });
+    if (ownTx) db.exec("COMMIT");
+    return true;
+  } catch (err) {
+    if (ownTx) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+    }
+    throw err;
+  }
 }
 
 export function confirmDebtPaid(
@@ -407,11 +427,18 @@ export function confirmDebtPaid(
   return true;
 }
 
-/** Propose payment for all open pending debts. */
+/** Propose payment for all open pending debts (filters in SQL before LIMIT). */
 export function proposeAllDebtPayments(
   db: DatabaseSync,
   opts?: Parameters<typeof proposeDebtPayment>[2],
 ): DebtPaymentProposal[] {
-  const open = listOpenDebts(db, 50).filter((d) => d.status === "pending");
-  return open.map((d) => proposeDebtPayment(db, d.id, opts));
+  const pending = db
+    .prepare(
+      `SELECT id FROM citation_debt
+       WHERE status = 'pending'
+       ORDER BY created_at ASC
+       LIMIT 50`,
+    )
+    .all() as { id: string }[];
+  return pending.map((d) => proposeDebtPayment(db, d.id, opts));
 }

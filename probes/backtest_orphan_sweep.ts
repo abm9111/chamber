@@ -104,6 +104,12 @@ const failures: string[] = [];
   const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
   console.log(`\nreal run exit: ${r.status}`);
 
+  if (r.error) {
+    failures.push(`a real run failed to spawn: ${r.error.message}`);
+  }
+  if (r.status !== 0) {
+    failures.push(`a real run exited non-zero (${r.status}): ${out.slice(0, 300)}`);
+  }
   if (!existsSync(decoy) || !existsSync(join(decoy, "corpus-stand-in.md"))) {
     failures.push("a real run DESTROYED another run's working directory — the defect this probe exists for");
   }

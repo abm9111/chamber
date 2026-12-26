@@ -79,13 +79,13 @@ here, where the two copies could drift apart from each other.
 
 What's different for a vault: `chamber verify` alone is a hash comparison
 against stored pins, no model involved, and its cost scales with how many
-citations you have. `chamber ingest` is the expensive step — it re-walks and
-re-embeds every file under the configured root on every run, not just what
-changed (KNOWN_LIMITATIONS entry 15). Running both every 15 minutes, as
-below, is unremarkable for a personal vault. If ingest gets slow enough to
-notice, split the two: ingest on a coarser schedule, and the bare one-liner —
-which only reports on whatever the last ingest already found — on a tighter
-one, to keep the vault's copy fresh in between.
+citations you have. `chamber ingest` re-walks the configured root and embeds
+any new or changed passages (unchanged passages that already carry vectors from
+the active model are reused). Running both every 15 minutes, as below, is
+unremarkable for a personal vault. If ingest gets slow enough to notice, split
+the two: ingest on a coarser schedule, and the bare one-liner — which only
+reports on whatever the last ingest already found — on a tighter one, to keep
+the vault's copy fresh in between.
 
 **macOS (launchd)**, every 15 minutes. Save as
 `~/Library/LaunchAgents/com.chamber.verify-obsidian.plist`, substituting

@@ -32,7 +32,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,12 +41,12 @@ import { upsertDocument, LOCAL_HASH_MODEL } from "../src/vector.ts";
 import { commitBelief } from "../src/commit_belief.ts";
 import { verifyBeliefSources } from "../src/pins.ts";
 
-// File-backed, not `:memory:`, because step 4 runs the real CLI as a
-// subprocess against this database. An in-memory database cannot be handed to
-// another process, and reproducing the CLI's arithmetic in here instead is the
-// thing this probe was originally wrong about — see the note at step 4.
-const DB_PATH = join(mkdtempSync(join(tmpdir(), "chamber-partial-")), "p.sqlite");
-const db = openChamberDb(DB_PATH);
+const TMP_DIR = mkdtempSync(join(tmpdir(), "chamber-partial-"));
+const DB_PATH = join(TMP_DIR, "p.sqlite");
+const CFG_PATH = join(TMP_DIR, "config.json");
+
+try {
+  const db = openChamberDb(DB_PATH);
 
 // Step 1 — three real passages, one belief pinned to all three.
 const docs = ["alpha", "beta", "gamma"].map((name, i) => {
@@ -108,28 +108,46 @@ console.log("\ndrift report entry:", JSON.stringify(entry, null, 2));
 // reporting on a system it is not actually reading. So it now spawns the CLI
 // the scheduled job spawns, against the same database, and takes the exit
 // status from the process rather than from a reimplementation of it.
-const CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "cli.ts");
-const run = spawnSync(
-  process.execPath,
-  ["--experimental-strip-types", CLI, "verify"],
-  { encoding: "utf8", env: { ...process.env, CHAMBER_DB: DB_PATH }, timeout: 60_000 },
-);
-const cliExitCode = run.status;
-console.log(`\n${(run.stdout ?? "").trim()}`);
-console.log(`\nchamber verify exit code: ${cliExitCode}`);
+  const CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "cli.ts");
+  const run = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", CLI, "verify"],
+    {
+      encoding: "utf8",
+      env: { ...process.env, CHAMBER_DB: DB_PATH, CHAMBER_CONFIG: CFG_PATH },
+      timeout: 60_000,
+    },
+  );
+  const cliExitCode = run.status;
+  const stdout = (run.stdout ?? "").trim();
+  const stderr = (run.stderr ?? "").trim();
+  console.log(`\n${stdout}`);
+  if (stderr) console.log(`stderr: ${stderr}`);
+  console.log(`\nchamber verify exit code: ${cliExitCode}`);
 
-const partialLossSilent =
-  belief.ok === true &&
-  supportRows.n === 3 &&
-  entry !== undefined &&
-  entry.total === 3 &&
-  entry.verified === 1 &&
-  entry.failures.length === 2 &&
-  cliExitCode === 0;
+  // Assert setup controls separately so a setup bug or CLI crash never reads as "not reproduced".
+  const failures: string[] = [];
+  if (belief.ok !== true) failures.push("setup failed: belief did not commit");
+  if (supportRows.n !== 3) failures.push(`setup failed: expected 3 belief_source rows, got ${supportRows.n}`);
+  if (!entry || entry.total !== 3 || entry.verified !== 1 || entry.failures.length !== 2) {
+    failures.push(`setup failed: expected 1/3 verified with 2 failures, got ${JSON.stringify(entry)}`);
+  }
+  if (run.error) failures.push(`CLI spawn error: ${run.error.message}`);
+  if (cliExitCode !== 1) {
+    failures.push(
+      `expected chamber verify exit 1 for partial evidence loss, got ${cliExitCode}`,
+    );
+  }
+  if (!/1 with some support lost/.test(stdout) || !/hash_mismatch/.test(stdout)) {
+    failures.push("chamber verify stdout did not report the partial drift (`1 with some support lost` + `hash_mismatch`)");
+  }
 
-console.log(
-  partialLossSilent
-    ? "\n>>> CONFIRMED — a belief that lost 2 of its 3 pins produces exit 0: partial evidence loss is invisible to exit-status monitoring"
-    : "\n>>> not reproduced — partial evidence loss now affects the exit status",
-);
-process.exit(partialLossSilent ? 1 : 0);
+  console.log(
+    failures.length > 0
+      ? `\n>>> BROKEN CONTRACT\n${failures.map((f) => `    - ${f}`).join("\n")}`
+      : "\n>>> partial evidence loss exits 1 and names the drifted pins",
+  );
+  process.exitCode = failures.length > 0 ? 1 : 0;
+} finally {
+  rmSync(TMP_DIR, { recursive: true, force: true });
+}

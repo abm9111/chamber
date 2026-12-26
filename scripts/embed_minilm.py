@@ -38,13 +38,19 @@ import re
 import stat
 import sys
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 # Imported in _import_stack(), after the argv length check, so a long argument
 # is refused on a machine with no model installed.
-np = None
-ort = None
-Tokenizer = None
+if TYPE_CHECKING:
+    import numpy as np
+    import onnxruntime as ort  # type: ignore[import-untyped]
+    from tokenizers import Tokenizer as TokenizerCls
+else:
+    np: Any = None
+    ort: Any = None
+
+Tokenizer: Any = None
 
 ROOT = Path(__file__).resolve().parents[1]
 # What the files must be comes from the installed package, always: VERSION is
@@ -65,8 +71,8 @@ TOK_PATH = MODEL_DIR / "tokenizer.json"
 MAX_TOKENS = 256
 
 _session: ort.InferenceSession | None = None
-_tokenizer: Tokenizer | None = None
-_measurer: Tokenizer | None = None
+_tokenizer: TokenizerCls | None = None
+_measurer: TokenizerCls | None = None
 # What verify_weights hashed, kept so that these bytes, and not whatever is at
 # the paths a moment later, are what the session and the tokenizers are built
 # from. The weights are dropped once the session holds its own copy.
@@ -203,7 +209,7 @@ def verify_weights() -> None:
     _weights_verified = True
 
 
-def _load() -> tuple[ort.InferenceSession, Tokenizer]:
+def _load() -> tuple[ort.InferenceSession, TokenizerCls]:
     global _session, _tokenizer, _onnx_bytes
     verify_weights()
     if _session is None:
@@ -232,7 +238,7 @@ def _load() -> tuple[ort.InferenceSession, Tokenizer]:
     return _session, _tokenizer
 
 
-def _measuring_tokenizer() -> Tokenizer:
+def _measuring_tokenizer() -> TokenizerCls:
     """A second tokenizer with no truncation, used only to measure overflow.
 
     The embedding tokenizer cannot answer "how long was this really": it has
@@ -249,7 +255,10 @@ def _measuring_tokenizer() -> Tokenizer:
     return _measurer
 
 
-def mean_pool(last_hidden: np.ndarray, attention_mask: np.ndarray) -> np.ndarray:
+def mean_pool(
+    last_hidden: np.ndarray[Any, Any],
+    attention_mask: np.ndarray[Any, Any],
+) -> np.ndarray[Any, Any]:
     """Mean pool over tokens with attention mask, then L2-normalize."""
     # last_hidden: (batch, seq, hidden)
     mask = attention_mask.astype(np.float32)[:, :, None]  # (b, s, 1)
@@ -258,10 +267,10 @@ def mean_pool(last_hidden: np.ndarray, attention_mask: np.ndarray) -> np.ndarray
     emb = summed / counts
     norms = np.linalg.norm(emb, axis=1, keepdims=True)
     norms = np.clip(norms, a_min=1e-9, a_max=None)
-    return emb / norms
+    return cast("np.ndarray[Any, Any]", emb / norms)
 
 
-def report_truncation(texts: list[str], enc: list) -> None:
+def report_truncation(texts: list[str], enc: list[Any]) -> None:
     """Announce, on stderr, any input whose tail was dropped.
 
     Truncation at MAX_TOKENS is correct -- it is what the model was trained
@@ -329,9 +338,9 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
 
     outs = session.run(None, inputs)
     # first output is last_hidden_state
-    last_hidden = outs[0]
+    last_hidden = cast("np.ndarray[Any, Any]", outs[0])
     pooled = mean_pool(last_hidden, attention_mask)
-    return pooled.astype(np.float32).tolist()
+    return cast("list[list[float]]", pooled.astype(np.float32).tolist())
 
 
 ARGV_LIMIT = 2048
@@ -343,10 +352,12 @@ ARGV_REFUSAL = (
 
 def _import_stack() -> None:
     global np, ort, Tokenizer
-    import numpy as np  # noqa: PLC0415
-    import onnxruntime as ort  # noqa: PLC0415
-    from tokenizers import Tokenizer as _Tokenizer  # noqa: PLC0415
+    import numpy as _np
+    import onnxruntime as _ort
+    from tokenizers import Tokenizer as _Tokenizer
 
+    np = _np
+    ort = _ort
     Tokenizer = _Tokenizer
 
 

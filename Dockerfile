@@ -5,7 +5,7 @@
 #   docker build -t chamber .
 #   docker run -i --rm chamber
 #
-# Node 24 satisfies the 23.6+ floor (built-in TypeScript type stripping).
+# Node 26 satisfies the 23.6+ floor (built-in TypeScript type stripping).
 # There are zero runtime dependencies, so there is no npm install step.
 FROM node:26-slim
 
@@ -35,10 +35,13 @@ COPY package.json ./
 # initialize and tools/list respond before any config exists; tool calls
 # resolve config on first use (CHAMBER_* env vars or a mounted config file).
 
-# node:24-slim ships an unprivileged `node` user (uid 1000) with its own
+# node:26-slim ships an unprivileged `node` user (uid 1000) with its own
 # $HOME, which is where the database lands on first tool call — the copied
-# sources are only ever read, so no ownership change is needed. Root bought
-# nothing here and cost a container-escape precondition (trivy DS-0002).
-USER node
+# sources are only ever read, so no ownership change is needed. Numeric UID:GID
+# makes non-root enforcement verifiable without /etc/passwd lookup.
+USER 1000:1000
+
+# Stdio MCP server (no listening port); disable default healthcheck explicitly.
+HEALTHCHECK NONE
 
 CMD ["node", "--experimental-strip-types", "src/mcp_server.ts"]

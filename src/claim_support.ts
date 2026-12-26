@@ -89,6 +89,21 @@ function numberWordValue(word: string): number | undefined {
   return d >= 2 && u >= 1 ? d * 10 + u : undefined;
 }
 /**
+ * True when a spelled number word at `index` in normalized `text` is directly
+ * preceded by a minus sign (ignoring inline markup SEP `\uE000`) and not glued
+ * to a preceding word/quantity token (e.g. `twenty-five` or `10%-five`).
+ */
+function hasSpelledLeadingMinus(text: string, index: number): boolean {
+  let p = index - 1;
+  while (p >= 0 && text[p] === SEP) p--;
+  if (p < 0 || text[p] !== "-") return false;
+  let before = p - 1;
+  while (before >= 0 && text[before] === SEP) before--;
+  if (before < 0) return true;
+  return !/[\p{L}\p{N}%°+)\]]/u.test(text[before]!);
+}
+
+/**
  * Does the passage spell out the count `n`? Each spelled number is read whole,
  * so "five" inside "fifty-five" is 55, not 5 — a word search let "fifty-five"
  * satisfy "5" and "seventy-seven" satisfy "seventy" (self-review).
@@ -96,8 +111,16 @@ function numberWordValue(word: string): number | undefined {
 function spelledFound(haystack: string, n: number): boolean {
   for (const m of haystack.matchAll(NUMBER_WORD)) {
     // "-five" is minus five, as "-5" is: not a count of five.
-    if (haystack[m.index - 1] === "-" && !/[\p{L}\p{N}]/u.test(haystack[m.index - 2] ?? "")) continue;
+    if (hasSpelledLeadingMinus(haystack, m.index)) continue;
     if (numberWordValue(m[0]) === n) return true;
+  }
+  return false;
+}
+function spelledNegativeFound(haystack: string, n: number): boolean {
+  for (const m of haystack.matchAll(NUMBER_WORD)) {
+    if (hasSpelledLeadingMinus(haystack, m.index)) {
+      if (numberWordValue(m[0]) === n) return true;
+    }
   }
   return false;
 }
@@ -153,6 +176,15 @@ function normalize(text: string): string {
     // (VIGIL on 359d706). Claim and passage alike.
     // Minus entities are minus signs (VIGIL AIML-006).
     .replace(/&minus;|&#8722;|&#x2212;/gi, "-")
+    // Block/cell/line-break HTML tags separate distinct cells/paragraphs and must
+    // act as hard whitespace boundaries so a trailing digit/unit in one cell
+    // (e.g. `<td>Q3</td><td>-5%</td>`) never turns the next cell's minus sign
+    // into a range dash. Inline formatting tags (`<b>`, `<span>`, `<em>`, etc.)
+    // still become SEP so `-<span>5%</span>` and `**10%**–20%` keep working.
+    .replace(
+      /<\/?(?:td|th|tr|table|thead|tbody|tfoot|p|div|li|ul|ol|br|hr|h[1-6]|section|article|blockquote|pre|dt|dd)\b[^<>]{0,200}>/gi,
+      " ",
+    )
     .replace(/<\/?[A-Za-z][^<>]{0,200}>/g, SEP)
     .replace(/~~|==/g, SEP)
     // `_` inside a token is part of it — "1_000", "MAX_PASSAGES" — and only
@@ -321,7 +353,10 @@ export function specificTerms(claim: string, opts: TermOptions = {}): string[] {
     add(base);
     return " ";
   });
-  for (const m of text.matchAll(NUMBER_WORD)) add(m[0].toLowerCase().replace(" ", "-"));
+  for (const m of text.matchAll(NUMBER_WORD)) {
+    const word = m[0].toLowerCase().replace(" ", "-");
+    add(hasSpelledLeadingMinus(text, m.index) ? `-${word}` : word);
+  }
   for (const m of text.matchAll(NUMBER)) add(bareNumber(m[0]));
   for (const m of text.matchAll(NAME)) {
     if (CONNECTIVES.has(m[0].toLowerCase())) continue;
@@ -423,6 +458,15 @@ export function missingTermsIn(claim: string, text: PreparedText, opts: TermOpti
 export function termsMissingIn(terms: string[], text: PreparedText): string[] {
   const { haystack, numeric } = text;
   return terms.filter((term) => {
+    if (term.startsWith("-")) {
+      const negCounted = numberWordValue(term.slice(1));
+      if (negCounted !== undefined) {
+        return !(
+          numberFound(numeric, `-${negCounted}`, "") ||
+          spelledNegativeFound(haystack, negCounted)
+        );
+      }
+    }
     const counted = numberWordValue(term);
     if (counted !== undefined) {
       return !(countDigitsFound(numeric, counted) || spelledFound(haystack, counted));

@@ -13,6 +13,7 @@
  */
 
 import type { DatabaseSync } from "node:sqlite";
+import { auditApproval } from "./audit.ts";
 import { newId } from "./hash.ts";
 
 export type WriteTarget =
@@ -89,14 +90,19 @@ function backgroundSkillAllowed(db: DatabaseSync, origin: WriteOrigin): {
   ok: boolean;
   reason?: string;
 } {
-  if (origin !== "background_review" && origin !== "dream" && origin !== "cron") {
+  if (
+    origin !== "background_review" &&
+    origin !== "dream" &&
+    origin !== "cron" &&
+    origin !== "subagent"
+  ) {
     return { ok: true };
   }
   const mode = policy(db, "auto_skill_improve", "quarantine");
   if (mode === "off") {
     return { ok: false, reason: "auto_skill_improve=off; background skill writes disabled" };
   }
-  // quarantine | on → may queue (apply still gated by skills.write_approval)
+  // quarantine | on → may queue (apply still gated by skills.write_approval + quarantine)
   return { ok: true };
 }
 
@@ -139,10 +145,14 @@ export function proposeWrite(
 ): ProposeResult {
   const { target, action, subject, payload, origin, authorFamily, reason } = input;
 
-  if (
-    (target === "skill" || target === "skill_file") &&
-    (origin === "background_review" || origin === "dream" || origin === "cron")
-  ) {
+  const isSkillTarget = target === "skill" || target === "skill_file";
+  const isBackgroundOrigin =
+    origin === "background_review" ||
+    origin === "dream" ||
+    origin === "cron" ||
+    origin === "subagent";
+
+  if (isSkillTarget && isBackgroundOrigin) {
     const bg = backgroundSkillAllowed(db, origin);
     if (!bg.ok) {
       return { status: "rejected_by_policy", reason: bg.reason ?? "blocked" };
@@ -153,26 +163,21 @@ export function proposeWrite(
   const postureStrict =
     (process.env.CHAMBER_POSTURE ?? "auto").toLowerCase() === "strict";
   const needsApproval = postureStrict || approvalRequired(db, target);
+  const rawTtl =
+    input.ttlHours ?? Number(policy(db, "pending_ttl_hours", "72"));
   const ttlHours =
-    input.ttlHours ??
-    parseInt(policy(db, "pending_ttl_hours", "72"), 10);
+    Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : 72;
   const expiresAt = new Date(Date.now() + ttlHours * 3600_000).toISOString();
   const writeId = newId("pw");
 
-  // If approvals OFF for this target, still record as applied_immediate path
-  // only for foreground human-driven — background never auto-applies skills when
-  // auto_skill_improve is quarantine (default).
-  const autoApply =
-    !needsApproval &&
-    origin === "foreground" &&
-    policy(db, "auto_skill_improve", "quarantine") !== "quarantine";
+  // Background skill writes must always queue while auto_skill_improve is in
+  // quarantine (default), even if skills.write_approval was turned off.
+  const skillQuarantined =
+    isSkillTarget &&
+    isBackgroundOrigin &&
+    policy(db, "auto_skill_improve", "quarantine") === "quarantine";
 
-  if (autoApply && (target === "skill" || target === "skill_file")) {
-    // Extremely unsafe path — only if operator explicitly set both policies off/on wrong.
-    // Still insert audit row as applied for traceability.
-  }
-
-  const status = needsApproval ? "pending" : "approved";
+  const status = needsApproval || skillQuarantined ? "pending" : "approved";
 
   db.prepare(
     `INSERT INTO pending_write (
@@ -193,6 +198,14 @@ export function proposeWrite(
     expiresAt,
     status === "approved" ? new Date().toISOString() : null,
     status === "approved" ? "auto_policy" : null,
+  );
+
+  auditApproval(
+    db,
+    status === "pending" ? "write_queued" : "write_applied_immediate",
+    writeId,
+    status === "pending" ? origin : "auto_policy",
+    { target, action, subject, origin, status },
   );
 
   if (status === "pending") {
@@ -400,12 +413,19 @@ export function decideWrite(
     );
   }
 
-  if (row.expires_at && Date.parse(row.expires_at) < Date.now()) {
+  const expiresMs = row.expires_at ? Date.parse(row.expires_at) : null;
+  if (
+    row.expires_at &&
+    (expiresMs === null || Number.isNaN(expiresMs) || expiresMs < Date.now())
+  ) {
     db.prepare(
       `UPDATE pending_write SET status = 'expired', decided_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-       decided_by = 'system', decision_note = 'ttl elapsed — expire ≠ approve'
+       decided_by = 'system', decision_note = 'ttl elapsed or invalid expires_at — expire ≠ approve'
        WHERE id = ? AND status = 'pending'`,
     ).run(writeId);
+    auditApproval(db, "write_expired", writeId, "system", {
+      expiresAt: row.expires_at,
+    });
     return conflict(
       "expired",
       "pending write expired (fail closed)",
@@ -413,13 +433,14 @@ export function decideWrite(
     );
   }
 
-  // Atomic transition: only pending → decision
+  // Atomic transition: only pending and unexpired → decision
   const result = db
     .prepare(
       `UPDATE pending_write
        SET status = ?, decided_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
            decided_by = ?, decision_note = ?
-       WHERE id = ? AND status = 'pending'`,
+       WHERE id = ? AND status = 'pending'
+         AND (expires_at IS NULL OR expires_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
     )
     .run(decision, decidedBy, note ?? null, writeId);
 
@@ -462,6 +483,10 @@ export function decideWrite(
       again?.decided_by,
     );
   }
+
+  auditApproval(db, `write_${decision}`, writeId, decidedBy, {
+    note: note ?? null,
+  });
 
   return { ok: true, idempotent: false, status: decision };
 }

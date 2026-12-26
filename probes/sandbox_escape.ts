@@ -43,11 +43,41 @@ const r = runInSandbox({
 console.log("backend reported:", r.backend, " ok:", r.ok);
 console.log(r.stdout || r.stderr || r.error);
 
-const escaped =
-  r.ok && (r.stdout.includes('"wroteOutside": true') || r.stdout.includes("RESOLVED"));
+const failures: string[] = [];
+if (!r.ok) {
+  // Refusal is expected only when CHAMBER_SANDBOX_REQUIRED=1 and no isolating backend exists.
+  const required = process.env.CHAMBER_SANDBOX_REQUIRED === "1";
+  const cleanRefusal =
+    required &&
+    r.backend === "none" &&
+    typeof r.error === "string" &&
+    /sandbox|isolat|refus|unavailable/i.test(r.error);
+  if (!cleanRefusal) {
+    failures.push(
+      `unexpected sandbox failure (not a clean no-backend refusal): backend=${r.backend} error=${r.error ?? r.stderr ?? "(empty)"}`,
+    );
+  }
+} else {
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = JSON.parse(r.stdout) as Record<string, unknown>;
+  } catch {
+    failures.push(`sandbox payload exited ok but stdout was not valid JSON: ${r.stdout.slice(0, 200)}`);
+  }
+  if (parsed) {
+    if (parsed.wroteOutside === true) failures.push("payload wrote to host $HOME");
+    if (parsed.homeReadable === true) failures.push("payload read host $HOME entries");
+    if (parsed.sshExists === true) failures.push("payload saw host ~/.ssh");
+    if (parsed.secretsExists === true) failures.push("payload saw host ~/.secrets");
+    if (typeof parsed.net === "string" && parsed.net.startsWith("RESOLVED")) {
+      failures.push(`payload resolved external DNS: ${parsed.net}`);
+    }
+  }
+}
+
 console.log(
-  escaped
-    ? "\n>>> ESCAPE CONFIRMED — sandbox does not isolate"
+  failures.length > 0
+    ? `\n>>> ESCAPE OR BROKEN PROBE\n${failures.map((f) => `    - ${f}`).join("\n")}`
     : "\n>>> no escape detected",
 );
-process.exit(escaped ? 1 : 0);
+process.exit(failures.length > 0 ? 1 : 0);

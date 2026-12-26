@@ -7,6 +7,7 @@
 
 import type { DatabaseSync } from "node:sqlite";
 import { newId } from "./hash.ts";
+import { appendAudit } from "./audit.ts";
 
 export interface ExpiryReport {
   scanned: number;
@@ -35,50 +36,85 @@ export function runExpiryJob(db: DatabaseSync, now = new Date()): ExpiryReport {
   const beliefIds: string[] = [];
 
   for (const row of due) {
-    db.prepare(
-      `UPDATE belief SET status = 'expired' WHERE id = ? AND status = 'active'`,
-    ).run(row.id);
-    expired++;
-    beliefIds.push(row.id);
-
-    db.prepare(
-      `INSERT INTO gate_event (id, gate, action, subject_kind, subject_id, detail_json)
-       VALUES (?, 'expiry', 'suspended', 'belief', ?, ?)`,
-    ).run(
-      newId("ge"),
-      row.id,
-      JSON.stringify({ at: iso }),
-    );
-
-    // Ticket per load-bearing skill dependency
-    const deps = db
-      .prepare(
-        `SELECT skill_id FROM skill_dependencies
-         WHERE belief_id = ? AND load_bearing = 1`,
-      )
-      .all(row.id) as { skill_id: string }[];
-
-    for (const d of deps) {
-      const tid = newId("tkt");
-      try {
-        db.prepare(
-          `INSERT INTO re_evaluation_ticket (
-             id, belief_id, cause, status
-           ) VALUES (?, ?, 'half_life', 'open')`,
-        ).run(tid, row.id);
-        tickets++;
-      } catch {
-        // table may use different shape — best-effort
-        tickets++;
+    let rowTickets = 0;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const upd = db
+        .prepare(
+          `UPDATE belief SET status = 'expired' WHERE id = ? AND status = 'active'`,
+        )
+        .run(row.id);
+      if (Number(upd.changes ?? 0) === 0) {
+        db.exec("COMMIT");
+        continue;
       }
+
       db.prepare(
         `INSERT INTO gate_event (id, gate, action, subject_kind, subject_id, detail_json)
-         VALUES (?, 'expiry', 'escalated', 'skill', ?, ?)`,
+         VALUES (?, 'expiry', 'suspended', 'belief', ?, ?)`,
       ).run(
         newId("ge"),
-        d.skill_id,
-        JSON.stringify({ belief_id: row.id, ticket: tid }),
+        row.id,
+        JSON.stringify({ at: iso }),
       );
+
+      // Ticket per load-bearing skill dependency
+      const deps = db
+        .prepare(
+          `SELECT skill_id FROM skill_dependencies
+           WHERE belief_id = ? AND load_bearing = 1`,
+        )
+        .all(row.id) as { skill_id: string }[];
+
+      for (const d of deps) {
+        const tid = newId("tkt");
+        let ticketInserted = false;
+        try {
+          db.prepare(
+            `INSERT INTO re_evaluation_ticket (
+               id, belief_id, cause, status
+             ) VALUES (?, ?, 'half_life', 'open')`,
+          ).run(tid, row.id);
+          ticketInserted = true;
+          rowTickets++;
+        } catch (err) {
+          appendAudit(db, {
+            category: "gate",
+            action: "expiry_ticket_failed",
+            actor: "system",
+            subjectId: d.skill_id,
+            detail: {
+              belief_id: row.id,
+              error: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
+            },
+          });
+        }
+        if (ticketInserted) {
+          db.prepare(
+            `INSERT INTO gate_event (id, gate, action, subject_kind, subject_id, detail_json)
+             VALUES (?, 'expiry', 'escalated', 'skill', ?, ?)`,
+          ).run(
+            newId("ge"),
+            d.skill_id,
+            JSON.stringify({ belief_id: row.id, ticket: tid }),
+          );
+        }
+      }
+
+      appendAudit(db, {
+        category: "gate",
+        action: "belief_expired",
+        actor: "system",
+        subjectId: row.id,
+        detail: { at: iso, tickets: rowTickets },
+      });
+      db.exec("COMMIT");
+      expired++;
+      tickets += rowTickets;
+      beliefIds.push(row.id);
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+      throw err;
     }
   }
 

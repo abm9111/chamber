@@ -209,22 +209,16 @@ function dbPath(): string {
 /**
  * Open the resolved database.
  *
- * `openChamberDb` creates the parent directory, and on a location it cannot
- * use falls back to `/tmp/chamber.sqlite` then `:memory:` — announcing every
- * such redirect on stderr, naming both paths. This catch is the last one:
- * anything that reaches it (a corrupt database, a broken `sql/*.sql`) is a
- * failure `openChamberDb` deliberately refuses to relocate. Dropping into
- * `:memory:` here keeps a command from dying outright, but it must not do so
- * quietly — every write this run makes is discarded at exit, and `banner()`
- * would otherwise still print the durable path it never opened.
+ * `openChamberDb` creates the parent directory, and on an unusable location
+ * falls back to a per-UID temp database then `:memory:` — announcing every
+ * such redirect on stderr, naming both paths. Anything that reaches this catch
+ * (a corrupt database, ownership refusal, or broken `sql/*.sql`) fails closed
+ * with exit code 1 rather than dropping into `:memory:`, which would mask
+ * corruption or drift with a green exit 0.
  *
- * `openChamberDb`'s own fallbacks needed the same treatment and were not
- * getting it. The `:memory:` leg below repoints `resolvedDbPath`, so `banner()`
- * follows the data; the `/tmp` leg inside `openChamberDb` updated nothing, so
- * stdout kept announcing the durable path while rows landed in
- * `/tmp/chamber.sqlite` and only stderr disagreed — which made
- * `chamber status 2>/dev/null` a confident lie. The `onRedirect` callback
- * closes that: wherever the data actually goes, that is what gets printed.
+ * The `onRedirect` callback repoints `resolvedDbPath` whenever `openChamberDb`
+ * redirects to the per-UID temp fallback or `:memory:`, so `banner()` always
+ * prints the path actually opened.
  */
 function open(): DatabaseSync {
   const requested = dbPath();
@@ -234,14 +228,11 @@ function open(): DatabaseSync {
     });
   } catch (err) {
     process.stderr.write(
-      `chamber: WARNING — could not open the database at ${requested}: ` +
+      `chamber: ERROR — could not open the database at ${requested}: ` +
         `${formatErrorChain(err).join("; ")}\n` +
-        `chamber: WARNING — storing data at :memory: instead. ` +
-        `Data written now will NOT be in ${requested}; it is discarded when ` +
-        `this command exits.\n`,
+        `chamber: refusing to fall back to :memory: (would mask corruption or drift).\n`,
     );
-    resolvedDbPath = ":memory:";
-    return openChamberDb(":memory:");
+    process.exit(1);
   }
 }
 
@@ -561,7 +552,12 @@ function cmdApprove(db: DatabaseSync, writeId: string): void {
     process.exitCode = 1;
     return;
   }
-  markApplied(db, id);
+  const applied = markApplied(db, id);
+  if (!applied.ok) {
+    console.error(applied.reason);
+    process.exitCode = 1;
+    return;
+  }
   console.log(`approved + applied ${id}`);
   printQueue(db);
 }
@@ -2536,11 +2532,26 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         break;
       }
-      let args = {};
-      if (rest[2]) {
-        try { args = JSON.parse(rest.slice(2).join(" ")); } catch { args = {}; }
+      let args: Record<string, unknown> = {};
+      if (rest[2] !== undefined) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rest.slice(2).join(" "));
+        } catch (err) {
+          console.error(
+            `invalid JSON arguments for mcp-call: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          process.exitCode = 1;
+          break;
+        }
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          console.error("mcp-call arguments must be a JSON object");
+          process.exitCode = 1;
+          break;
+        }
+        args = parsed as Record<string, unknown>;
       }
-      const r = mcpGatedCall(db, url, tool, args as Record<string, unknown>);
+      const r = mcpGatedCall(db, url, tool, args);
       if (!r.ok) {
         console.error(r.reason);
         process.exitCode = 1;

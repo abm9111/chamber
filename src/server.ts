@@ -23,7 +23,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 import { openChamberDb } from "./db.ts";
-import { configPath, loadConfig } from "./config.ts";
+import { applyModelEnv, configPath, loadConfig } from "./config.ts";
 import { formatErrorChain } from "./error_chain.ts";
 import { spendLastHours, formatSpendFooter } from "./spend.ts";
 import {
@@ -226,7 +226,9 @@ const MAIN_THREAD_BUSY_MS = 250;
  */
 const db: DatabaseSync = ((): DatabaseSync => {
   try {
-    dbPath = loadConfig().database;
+    const cfg = loadConfig();
+    applyModelEnv(cfg);
+    dbPath = cfg.database;
     const opened = openChamberDb(dbPath, (actual) => {
       dbPath = actual;
     });
@@ -386,23 +388,42 @@ function readBody(req: IncomingMessage, res: ServerResponse): Promise<string | n
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
-    let refused = false;
+    let settled = false;
+    const finish = (val: string | null): void => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
     req.on("data", (c: Buffer) => {
-      if (refused) return;
+      if (settled) return;
       total += c.length;
       if (total > MAX_BODY_BYTES) {
-        refused = true;
         chunks.length = 0;
         refuseBody(req, res);
-        resolve(null);
+        finish(null);
         return;
       }
       chunks.push(c);
     });
     req.on("end", () => {
-      if (!refused) resolve(Buffer.concat(chunks).toString("utf8"));
+      finish(Buffer.concat(chunks).toString("utf8"));
     });
-    req.on("error", reject);
+    req.once("aborted", () => {
+      chunks.length = 0;
+      finish(null);
+    });
+    req.once("close", () => {
+      if (!req.complete) {
+        chunks.length = 0;
+        finish(null);
+      }
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      reject(err);
+    });
   });
 }
 
@@ -578,20 +599,33 @@ const server = createServer(async (req, res) => {
       // `pending_write.decided_by`, so a caller could sign its approval as
       // `human` or `slack:U123`. A route that cannot tell who is calling must
       // not let the caller say.
-      const r = decideWrite(db, {
-        writeId,
-        decision: "approved",
-        decidedBy: "http",
-      });
-      let applied = null;
-      if (r.ok && (r.status === "approved" || r.idempotent)) {
-        applied = markApplied(db, writeId);
+      db.exec("BEGIN IMMEDIATE");
+      let r: ReturnType<typeof decideWrite>;
+      let applied: ReturnType<typeof markApplied> | null = null;
+      try {
+        r = decideWrite(db, {
+          writeId,
+          decision: "approved",
+          decidedBy: "http",
+        });
+        if (r.ok && (r.status === "approved" || r.idempotent)) {
+          applied = markApplied(db, writeId);
+        }
+        db.exec("COMMIT");
+      } catch (e) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          /* already rolled back */
+        }
+        throw e;
       }
-      const status = r.ok ? 200 : r.code === "not_found" ? 404
-        : r.code === "conflict_opposite" || r.code === "concurrent_conflict" || r.code === "already_applied" || r.code === "already_rejected" || r.code === "already_approved" ? 409
-        : r.code === "expired" ? 410
+      const ok = r.ok && (applied === null || applied.ok);
+      const status = ok ? 200 : !r.ok && r.code === "not_found" ? 404
+        : !r.ok && (r.code === "conflict_opposite" || r.code === "concurrent_conflict" || r.code === "already_applied" || r.code === "already_rejected" || r.code === "already_approved") ? 409
+        : !r.ok && r.code === "expired" ? 410
         : 400;
-      json(res, status, { ...r, applied });
+      json(res, status, { ...r, ok, applied });
       return;
     }
 
@@ -616,29 +650,30 @@ const server = createServer(async (req, res) => {
     if (method === "POST" && path === "/deliberate") {
       const body = await readJson(req, res);
       if (body === null) return;
-      const kind = String(body.kind ?? "other") as
-        | "skill"
-        | "belief"
-        | "memory"
-        | "tool"
-        | "other";
+      const VALID_KINDS = new Set(["skill", "belief", "memory", "tool", "other"]);
+      const VALID_STAKES = new Set(["routine", "elevated", "consequential"]);
+      const rawKind = body.kind === undefined ? "other" : String(body.kind);
+      const rawStakes = body.stakes === undefined ? "routine" : String(body.stakes);
+      if (!VALID_KINDS.has(rawKind)) {
+        json(res, 400, {
+          error: `invalid kind: must be one of ${[...VALID_KINDS].join(", ")}`,
+        });
+        return;
+      }
+      if (!VALID_STAKES.has(rawStakes)) {
+        json(res, 400, {
+          error: `invalid stakes: must be one of ${[...VALID_STAKES].join(", ")}`,
+        });
+        return;
+      }
+      const kind = rawKind as "skill" | "belief" | "memory" | "tool" | "other";
+      const stakes = rawStakes as "routine" | "elevated" | "consequential";
       const subjectId = String(body.subjectId ?? "unknown");
       const question = String(body.question ?? "").trim();
       if (!question) {
         json(res, 400, { error: "question required" });
         return;
       }
-      // One transaction, so a 503 `busy` writes nothing and a failure part-way
-      // leaves nothing. `openDeliberation` is a run of autocommit statements
-      // (the deliberation row, one vote per faculty, the tally, the audit row,
-      // the spend row); with this thread's 250 ms wait on the write lock
-      // (`MAIN_THREAD_BUSY_MS`) a turn on the worker can take the lock between
-      // two of them, and the client was told to retry a request that had half
-      // happened. It is safe to wrap because everything it calls is synchronous
-      // and local: `completeSync` is the stub (it throws on the openai mode and
-      // `openDeliberation` catches that), and `appendAudit` joins a transaction
-      // that is already open instead of starting its own. Nothing here awaits,
-      // so no other request runs on this connection between BEGIN and COMMIT.
       db.exec("BEGIN IMMEDIATE");
       let r: ReturnType<typeof openDeliberation>;
       try {
@@ -646,7 +681,7 @@ const server = createServer(async (req, res) => {
           subjectKind: kind,
           subjectId,
           question,
-          stakes: (body.stakes as "routine" | "elevated" | "consequential") ?? "routine",
+          stakes,
           context: {
             openDebts: Number(body.openDebts ?? 0) || 0,
             hasSources: body.hasSources === false ? false : undefined,

@@ -45,7 +45,6 @@ services:
       - "443:443"
     environment:
       CHAMBER_DOMAIN: ${CHAMBER_DOMAIN:-localhost}
-      CHAMBER_API_TOKEN: ${CHAMBER_API_TOKEN:?set CHAMBER_API_TOKEN}
     volumes:
       - ./Caddyfile.compose:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

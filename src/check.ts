@@ -100,7 +100,7 @@ function readRoot(json: string | null): string | null {
 
 function realOrSelf(p: string): string {
   try {
-    return realpathSync(p);
+    return realpathSync.native(p);
   } catch {
     return resolve(p);
   }
@@ -115,17 +115,27 @@ function nativeReal(p: string): string {
   }
 }
 
-const inside = (rel: string): boolean => rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+const inside = (rel: string): boolean =>
+  rel !== "" &&
+  rel !== ".." &&
+  !rel.startsWith("../") &&
+  !rel.startsWith("..\\") &&
+  !isAbsolute(rel);
 
-/** Cached per `${root}\0${exclude.join("\0")}` — null means the folder is not poisoned. */
-const excludePoisonCache = new Map<string, string | null>();
+const EXCLUDE_POISON_TTL_MS = 5_000;
+const EXCLUDE_POISON_MAX = 256;
+/** Bounded short-TTL cache per `${root}\0${exclude.join("\0")}` — null means not poisoned. */
+const excludePoisonCache = new Map<string, { message: string | null; at: number }>();
 
 function buildPoisonedRoots(folders: readonly DeclaredFolder[]): Map<string, string> {
   const poisoned = new Map<string, string>();
+  const now = Date.now();
   for (const folder of folders) {
     if (folder.exclude.length === 0) continue;
     const key = `${folder.root}\0${folder.exclude.join("\0")}`;
-    let message = excludePoisonCache.get(key);
+    const entry = excludePoisonCache.get(key);
+    let message: string | null | undefined =
+      entry && now - entry.at < EXCLUDE_POISON_TTL_MS ? entry.message : undefined;
     if (message === undefined) {
       const counts = countExcludeMatches(folder.root, folder.exclude);
       // An unreadable root is not "the exclude matched nothing". Caching that
@@ -141,7 +151,10 @@ function buildPoisonedRoots(folders: readonly DeclaredFolder[]): Map<string, str
           break;
         }
       }
-      excludePoisonCache.set(key, message);
+      if (excludePoisonCache.size >= EXCLUDE_POISON_MAX) {
+        excludePoisonCache.clear();
+      }
+      excludePoisonCache.set(key, { message, at: now });
     }
     if (message) poisoned.set(folder.root, message);
   }
@@ -442,7 +455,7 @@ function diskMatches(rows: readonly Row[], text: string, fileRel: string): boole
   const { title, body } = splitFrontmatter(text);
   const passages = text.trim() === "" || body.trim() === "" ? [] : splitPassages(body);
   if (passages.length !== rows.length) return false;
-  const docTitle = title ?? fileRel.replace(/\.(?:md|markdown)$/i, "");
+  const docTitle = title ?? fileRel.replace(/\.(?:md|markdown|mdx)$/i, "");
   const byRef = new Map(rows.map((r) => [r.ref, r]));
   return passages.every((p) => {
     const ref = `${fileRel}#p${p.index}`;
@@ -483,7 +496,7 @@ function judgeIndexed(
   const { title, body } = splitFrontmatter(read.text);
   const passages = body.trim() === "" ? [] : splitPassages(body);
   if (passages.length === 0) return refuse(`${src}: empty body — nothing to judge`);
-  const docTitle = title ?? held.rel.replace(/\.(?:md|markdown)$/i, "");
+  const docTitle = title ?? held.rel.replace(/\.(?:md|markdown|mdx)$/i, "");
   const all: Row[] = passages.map((p) => ({
     id: `disk:${target.path}#p${p.index}`,
     ref: `${held.rel}#p${p.index}`,
@@ -601,7 +614,7 @@ function resolveFromDisk(
   const passages = read.text.trim() === "" || body.trim() === "" ? [] : splitPassages(body);
   if (passages.length === 0) return refuse(`${src}: empty body — nothing to judge`);
 
-  const docTitle = title ?? outer.rel.replace(/\.(?:md|markdown)$/i, "");
+  const docTitle = title ?? outer.rel.replace(/\.(?:md|markdown|mdx)$/i, "");
   const held = index.sameFile(real);
   if (held) {
     // The index holds this file: is it the text just read? Re-split exactly as

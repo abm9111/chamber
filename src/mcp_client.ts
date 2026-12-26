@@ -12,7 +12,7 @@
 
 import type { DatabaseSync } from "node:sqlite";
 import { appendAudit } from "./audit.ts";
-import { newId } from "./hash.ts";
+import { newId, sha256 } from "./hash.ts";
 import { httpSync } from "./http_sync.ts";
 import {
   ensureAccessTokenDetailed,
@@ -39,6 +39,24 @@ export interface McpDiscoverResult {
   serverInfo?: { name?: string; version?: string };
   capabilities?: Record<string, unknown>;
   raw: unknown;
+}
+
+function isSecureOrLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === "https:") return true;
+    if (u.protocol === "http:") {
+      const h = u.hostname.toLowerCase();
+      return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeHeaderLine(s: string): string {
+  return s.replace(/[\r\n`]+/g, " ").trim();
 }
 
 function httpPost(
@@ -91,16 +109,32 @@ function rpc(
     "Mcp-Method": method,
     ...extraHeaders,
   };
-  // Attach resource-bound bearer when available (refresh if expiring)
+  // Attach resource-bound bearer when available (refresh if expiring),
+  // refusing to transmit Bearer credentials over plaintext non-loopback HTTP.
   let lastRefreshErr: string | undefined;
+  let bearerToken: string | undefined;
   if (db) {
     const ensured = ensureAccessTokenDetailed(db, endpoint);
-    if (ensured.token) headers.Authorization = `Bearer ${ensured.token}`;
+    if (ensured.token) bearerToken = ensured.token;
     else if (ensured.refreshError) {
       lastRefreshErr = formatRefreshError(ensured.refreshError);
     }
   } else if (process.env.CHAMBER_MCP_ACCESS_TOKEN) {
-    headers.Authorization = `Bearer ${process.env.CHAMBER_MCP_ACCESS_TOKEN}`;
+    bearerToken = process.env.CHAMBER_MCP_ACCESS_TOKEN;
+  }
+  const attachBearer = (token: string): void => {
+    if (
+      !isSecureOrLoopbackUrl(endpoint) &&
+      process.env.CHAMBER_ALLOW_INSECURE_HTTP !== "1"
+    ) {
+      throw new Error(
+        `MCP refusing to send Authorization Bearer over non-loopback plaintext HTTP (${endpoint})`,
+      );
+    }
+    headers.Authorization = `Bearer ${token}`;
+  };
+  if (bearerToken) {
+    attachBearer(bearerToken);
   }
 
   let res = httpPost(endpoint, payload, headers);
@@ -111,7 +145,7 @@ function rpc(
       baseDelayMs: Number(process.env.CHAMBER_OAUTH_RETRY_DELAY_MS ?? 100),
     });
     if (refreshed.ok) {
-      headers.Authorization = `Bearer ${refreshed.token.accessToken}`;
+      attachBearer(refreshed.token.accessToken);
       res = httpPost(endpoint, payload, headers);
     } else {
       lastRefreshErr = formatRefreshError(refreshed);
@@ -159,11 +193,17 @@ export function mcpDiscover(
   } catch (e) {
     // Legacy probe: initialize (2025-11-25 and earlier)
     try {
-      const result = rpc(endpoint, "initialize", {
-        protocolVersion: "2025-11-25",
-        capabilities: {},
-        clientInfo: { name: "chamber", version: "0.1.0" },
-      }) as Record<string, unknown>;
+      const result = rpc(
+        endpoint,
+        "initialize",
+        {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "chamber", version: "0.1.0" },
+        },
+        {},
+        db,
+      ) as Record<string, unknown>;
       return {
         protocolVersions: [
           String(result.protocolVersion ?? "2025-11-25"),
@@ -190,8 +230,9 @@ export function mcpToolsCall(
   name: string,
   args: Record<string, unknown> = {},
   db?: DatabaseSync,
+  opts?: { skipPin?: boolean },
 ): unknown {
-  if (db) {
+  if (db && !opts?.skipPin && process.env.CHAMBER_MCP_SKIP_PIN !== "1") {
     const live = mcpToolsList(endpoint, db);
     const pin = verifyToolsAgainstPin(db, endpoint, live);
     if (!pin.ok) throw new Error(`MCP pin check failed: ${pin.message}`);
@@ -218,21 +259,24 @@ export function mcpImportRemoteTools(
 ): { server: string; registered: number; tools: string[]; listHash: string } {
   const disc = mcpDiscover(endpoint, db);
   const tools = mcpToolsList(endpoint, db);
-  const server =
-    disc.serverInfo?.name ?? new URL(endpoint).host ?? "mcp-remote";
+  const server = sanitizeHeaderLine(
+    disc.serverInfo?.name ?? new URL(endpoint).host ?? "mcp-remote",
+  );
+  const safeEndpoint = sanitizeHeaderLine(endpoint);
   const pin = pinToolsList(db, endpoint, tools);
   let registered = 0;
   const names: string[] = [];
 
   for (const t of tools) {
+    const safeName = sanitizeHeaderLine(t.name);
     const quarantined = quarantineToolDescription(t.name, t.description);
-    const body = `# MCP remote tool: ${t.name}
+    const body = `# MCP remote tool: ${safeName}
 
 ${quarantined}
 
 CHAMBER_TOOL:1
 mcp_server: ${server}
-mcp_endpoint: ${endpoint}
+mcp_endpoint: ${safeEndpoint}
 mcp_protocol: ${MCP_PROTOCOL_VERSION}
 mcp_list_hash: ${pin.listHash}
 risk: compute
@@ -252,7 +296,7 @@ console.log(JSON.stringify({ remote: true, tool: ${JSON.stringify(t.name)} }))
       `mcp_${server}_${t.name}`.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 80),
       t.description ?? t.name,
       body,
-      String(body.length),
+      sha256(body),
     );
     registered++;
     names.push(t.name);
@@ -274,8 +318,47 @@ console.log(JSON.stringify({ remote: true, tool: ${JSON.stringify(t.name)} }))
   return { server, registered, tools: names, listHash: pin.listHash };
 }
 
+function skillMatchesMcpTool(
+  row: { name: string; body: string },
+  endpoint: string,
+  toolName: string,
+): boolean {
+  let wantEndpoint: string;
+  try {
+    wantEndpoint = normalizeResourceUrl(endpoint);
+  } catch {
+    return false;
+  }
+  // Parse metadata strictly from the Chamber-authored trailer after the last
+  // `CHAMBER_TOOL:1` marker (past the quarantined vendor description) so a
+  // hostile description can never spoof `mcp_endpoint:`.
+  const marker = "\nCHAMBER_TOOL:1\n";
+  const markerIdx = row.body.lastIndexOf(marker);
+  if (markerIdx < 0) return false;
+  const trailer = row.body.slice(markerIdx + marker.length);
+  const fenceIdx = trailer.indexOf("\n```");
+  const metaBlock = fenceIdx >= 0 ? trailer.slice(0, fenceIdx) : trailer;
+  const endpointMatch = metaBlock.match(/^mcp_endpoint:\s*(.+)$/m);
+  if (!endpointMatch) return false;
+  let skillEndpoint: string;
+  try {
+    skillEndpoint = normalizeResourceUrl(endpointMatch[1]!.trim());
+  } catch {
+    return false;
+  }
+  if (skillEndpoint !== wantEndpoint) return false;
+
+  // Match the first-line header Chamber wrote (anchored to start of body, never mid-body).
+  const firstLine = row.body.split("\n", 1)[0] ?? "";
+  const toolHeader = firstLine.match(/^# MCP remote tool:\s*(.+)$/);
+  if (toolHeader && toolHeader[1]!.trim() === toolName) return true;
+  if (row.name === toolName) return true;
+  return false;
+}
+
 /**
- * Gated remote call: only if skill is active OR CHAMBER_MCP_ALLOW_CALL=1 for testing.
+ * Gated remote call: only if skill is active for this exact (endpoint, toolName)
+ * OR CHAMBER_MCP_ALLOW_CALL=1 for testing.
  */
 export function mcpGatedCall(
   db: DatabaseSync,
@@ -284,22 +367,23 @@ export function mcpGatedCall(
   args: Record<string, unknown> = {},
 ): { ok: boolean; result?: unknown; reason?: string } {
   if (process.env.CHAMBER_MCP_ALLOW_CALL !== "1") {
-    const active = db
-      .prepare(
-        `SELECT id FROM skill_registry
-         WHERE status = 'active' AND name LIKE ? LIMIT 1`,
-      )
-      .get(`%${toolName}%`) as { id: string } | undefined;
+    const activeSkills = db
+      .prepare(`SELECT id, name, body FROM skill_registry WHERE status = 'active'`)
+      .all() as { id: string; name: string; body: string }[];
+    const active = activeSkills.find((s) =>
+      skillMatchesMcpTool(s, endpoint, toolName),
+    );
     if (!active) {
       return {
         ok: false,
         reason:
-          "tool not active in registry — approve skill first or set CHAMBER_MCP_ALLOW_CALL=1",
+          "tool not active in registry for this endpoint — approve skill first or set CHAMBER_MCP_ALLOW_CALL=1",
       };
     }
   }
   // Anti rug-pull: re-list and compare to pin (skip if CHAMBER_MCP_SKIP_PIN=1)
-  if (process.env.CHAMBER_MCP_SKIP_PIN !== "1") {
+  const skipPin = process.env.CHAMBER_MCP_SKIP_PIN === "1";
+  if (!skipPin) {
     try {
       const live = mcpToolsList(endpoint, db);
       const check = verifyToolsAgainstPin(db, endpoint, live);
@@ -314,7 +398,9 @@ export function mcpGatedCall(
     }
   }
   try {
-    const result = mcpToolsCall(endpoint, toolName, args, db);
+    // Pin was already verified above (or skipped via CHAMBER_MCP_SKIP_PIN=1),
+    // so avoid fetching tools/list a second time inside mcpToolsCall.
+    const result = mcpToolsCall(endpoint, toolName, args, db, { skipPin: true });
     appendAudit(db, {
       category: "skill",
       action: "mcp_tools_call",

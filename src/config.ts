@@ -175,7 +175,7 @@ function deepestExisting(abs: string): { real: string; rest: string[] } {
   const rest: string[] = [];
   for (;;) {
     try {
-      return { real: realpathSync(head), rest };
+      return { real: realpathSync.native(head), rest };
     } catch {
       const parent = dirname(head);
       if (parent === head) return { real: head, rest }; // nothing on this path exists

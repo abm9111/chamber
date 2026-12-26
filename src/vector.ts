@@ -203,6 +203,14 @@ export function upsertDocument(
   let model: string;
   let vec: Float32Array;
   if (input.embedding) {
+    if (input.embedding.length === 0) {
+      throw new Error("vector: embedding cannot be empty");
+    }
+    for (let i = 0; i < input.embedding.length; i++) {
+      if (!Number.isFinite(input.embedding[i])) {
+        throw new Error(`vector: non-finite embedding value at index ${i}`);
+      }
+    }
     model = input.model ?? "injected";
     vec = l2Normalize(input.embedding);
   } else if (input.model === LOCAL_HASH_MODEL) {
@@ -781,8 +789,10 @@ export function searchVector(
       continue;
     }
     if (vec.length !== qVec.length) continue;
+    const score = cosineSimilarity(qVec, vec);
+    if (!Number.isFinite(score)) continue;
     rowById.set(row.id, row);
-    cosine.set(row.id, cosineSimilarity(qVec, vec));
+    cosine.set(row.id, score);
   }
 
   const toHit = (id: string, extra?: Partial<VectorHit>): VectorHit => {

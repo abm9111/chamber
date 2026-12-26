@@ -302,11 +302,10 @@ lacks onnxruntime falls back to hash vectors too, with a warning on stderr.
 **Set your excludes before the first ingest.** There is no default exclude list.
 Pointed at a folder of exported chat logs, Chamber will happily index all of
 them and answer from them — see `chamber corpus` and
-[`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) entry 11.
+[`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) entry 10.
 If the root is an Obsidian vault, exclude `.obsidian`, `.trash`, and
-`*sync-conflict*` before that first ingest. A symlinked folder is indexed under
-the link path. The check reads the real path too, because it uses the same
-per-entry rules as ingest. A link that leaves the declared folder is not read.
+`*sync-conflict*` before that first ingest. Symlinks that escape a declared
+folder are refused, and excludes apply on both link and real paths.
 
 ## Use it as a CI drift gate
 
@@ -446,8 +445,9 @@ expires is **not** an approved one.
 ## Development
 
 ```bash
-npm test        # 308 tests
+npm test        # acceptance test harness
 npm run typecheck
+npm run lint
 npm run probes  # adversarial probes; each one asserts a defect is absent
 ```
 
@@ -468,7 +468,7 @@ src/audit.ts            hash-chained log + incremental Merkle
 src/config.ts           settings: flag → env → config file → default
 src/db.ts               opens the database, loads every schema
 probes/                 adversarial probes, run by npm run probes
-demos/                  the four scenarios above, run in CI so they cannot rot
+demos/                  runnable scenarios, run in CI so they cannot rot
 docs/KNOWN_LIMITATIONS.md   what does not work, and what it costs
 docs/NEXT_LEVEL_PLAN.md     historical plan; several items already shipped
 ```

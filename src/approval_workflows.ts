@@ -67,25 +67,38 @@ function policyOn(db: DatabaseSync, key: string): boolean {
   return (row?.value ?? "on") === "on";
 }
 
-function payloadStakes(payloadJson: string): "routine" | "consequential" | null {
+function payloadStakes(
+  payloadJson: string,
+): "routine" | "consequential" | "absent" | "invalid" {
   try {
-    const p = JSON.parse(payloadJson) as { stakes?: string };
-    if (p.stakes === "consequential" || p.stakes === "routine") return p.stakes;
+    const p = JSON.parse(payloadJson) as unknown;
+    if (p === null || typeof p !== "object" || Array.isArray(p)) {
+      return "invalid";
+    }
+    const raw = (p as { stakes?: unknown }).stakes;
+    if (raw === undefined || raw === null) return "absent";
+    if (raw === "consequential" || raw === "routine") return raw;
+    return "invalid";
   } catch {
-    /* ignore */
+    return "invalid";
   }
-  return null;
 }
 
 function matchesRule(rule: WorkflowRow, pending: PendingRow): boolean {
   if (rule.match_target && rule.match_target !== pending.target) return false;
   if (rule.match_action && rule.match_action !== pending.action) return false;
   if (rule.match_origin && rule.match_origin !== pending.origin) return false;
+  const stakes = payloadStakes(pending.payload_json);
+  // Fail closed: malformed payload JSON or unrecognized stakes (e.g. "critical")
+  // must never match an auto_approve rule.
+  if (stakes === "invalid" && rule.outcome === "auto_approve") {
+    return false;
+  }
   if (rule.match_stakes) {
-    const stakes = payloadStakes(pending.payload_json);
-    // If rule requires stakes but payload has none, only match "routine" rules
-    // when stakes absent (treat missing as routine for narrow auto paths).
-    const effective = stakes ?? "routine";
+    if (stakes === "invalid") return false;
+    // If rule requires stakes and payload omitted it, only match "routine" rules
+    // when stakes is explicitly absent (never when unrecognized/malformed).
+    const effective = stakes === "absent" ? "routine" : stakes;
     if (rule.match_stakes !== effective) return false;
   }
   if (rule.require_payload_keys) {
@@ -244,12 +257,60 @@ export function evaluateWorkflows(
 
   if (matched.outcome === "auto_reject") {
     const note = matched.reject_reason ?? "workflow auto_reject";
-    decideWrite(db, pendingWriteId, "rejected", "auto_policy", note);
-    logEvent(db, matched.id, pendingWriteId, "auto_reject", { note });
-    return { pendingWriteId, matched: matchInfo, applied: "auto_reject", detail: note };
+    const ownTx = !db.isTransaction;
+    if (ownTx) db.exec("BEGIN IMMEDIATE");
+    try {
+      const decided = decideWrite(db, pendingWriteId, "rejected", "auto_policy", note);
+      if (!decided.ok) {
+        if (ownTx) db.exec("ROLLBACK");
+        return {
+          pendingWriteId,
+          matched: matchInfo,
+          applied: "queued_human",
+          detail: `auto_reject failed: ${decided.reason}`,
+        };
+      }
+      logEvent(db, matched.id, pendingWriteId, "auto_reject", { note });
+      if (ownTx) db.exec("COMMIT");
+      return { pendingWriteId, matched: matchInfo, applied: "auto_reject", detail: note };
+    } catch (err) {
+      if (ownTx) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          /* ignore */
+        }
+      }
+      throw err;
+    }
   }
 
   if (matched.outcome === "auto_approve") {
+    // Global posture floor: strict → never auto-approve
+    if ((process.env.CHAMBER_POSTURE ?? "auto").toLowerCase() === "strict") {
+      logEvent(db, matched.id, pendingWriteId, "require_human", {
+        reason: "CHAMBER_POSTURE=strict",
+      });
+      return {
+        pendingWriteId,
+        matched: matchInfo,
+        applied: "queued_human",
+        detail: "CHAMBER_POSTURE=strict blocks auto_approve",
+      };
+    }
+
+    if (payloadStakes(pending.payload_json) === "invalid") {
+      logEvent(db, matched.id, pendingWriteId, "require_human", {
+        reason: "invalid payload or unrecognized stakes",
+      });
+      return {
+        pendingWriteId,
+        matched: matchInfo,
+        applied: "queued_human",
+        detail: "invalid payload or unrecognized stakes — fail closed",
+      };
+    }
+
     if (!policyOn(db, "workflows.auto_approve_enabled")) {
       logEvent(db, matched.id, pendingWriteId, "skipped", {
         reason: "auto_approve_enabled=off",
@@ -275,31 +336,55 @@ export function evaluateWorkflows(
       };
     }
 
-    if (matched.max_auto_per_hour != null) {
-      const used = autoApproveCountLastHour(db, matched.id);
-      if (used >= matched.max_auto_per_hour) {
-        logEvent(db, matched.id, pendingWriteId, "rate_limited", {
-          used,
-          cap: matched.max_auto_per_hour,
-        });
+    const ownTx = !db.isTransaction;
+    if (ownTx) db.exec("BEGIN IMMEDIATE");
+    try {
+      if (matched.max_auto_per_hour != null) {
+        const used = autoApproveCountLastHour(db, matched.id);
+        if (used >= matched.max_auto_per_hour) {
+          logEvent(db, matched.id, pendingWriteId, "rate_limited", {
+            used,
+            cap: matched.max_auto_per_hour,
+          });
+          if (ownTx) db.exec("COMMIT");
+          return {
+            pendingWriteId,
+            matched: matchInfo,
+            applied: "rate_limited",
+            detail: `workflow ${matched.name} hit ${matched.max_auto_per_hour}/hour`,
+          };
+        }
+      }
+
+      const decided = decideWrite(
+        db,
+        pendingWriteId,
+        "approved",
+        "auto_policy",
+        `workflow:${matched.name}`,
+      );
+      if (!decided.ok) {
+        if (ownTx) db.exec("ROLLBACK");
         return {
           pendingWriteId,
           matched: matchInfo,
-          applied: "rate_limited",
-          detail: `workflow ${matched.name} hit ${matched.max_auto_per_hour}/hour`,
+          applied: "queued_human",
+          detail: `auto_approve failed: ${decided.reason}`,
         };
       }
+      logEvent(db, matched.id, pendingWriteId, "auto_approve");
+      if (ownTx) db.exec("COMMIT");
+      return { pendingWriteId, matched: matchInfo, applied: "auto_approve" };
+    } catch (err) {
+      if (ownTx) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          /* ignore */
+        }
+      }
+      throw err;
     }
-
-    decideWrite(
-      db,
-      pendingWriteId,
-      "approved",
-      "auto_policy",
-      `workflow:${matched.name}`,
-    );
-    logEvent(db, matched.id, pendingWriteId, "auto_approve");
-    return { pendingWriteId, matched: matchInfo, applied: "auto_approve" };
   }
 
   return { pendingWriteId, matched: matchInfo, applied: "queued_human" };

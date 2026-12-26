@@ -5,7 +5,7 @@
  *   npm test
  */
 
-import { openChamberDb, secureDatabaseFile } from "../src/db.ts";
+import { openChamberDb, secureDatabaseFile, tmpFallbackDbPath } from "../src/db.ts";
 import { CURL_FIXED_ARGV, buildCurlInvocation, httpSync } from "../src/http_sync.ts";
 import { TurnPool, TurnWorkerError } from "../src/turn_pool.ts";
 import { isSqliteBusy } from "../src/turn.ts";
@@ -328,7 +328,10 @@ type Suite =
   | "pins"
   | "cli"
   | "config"
+  | "daemon"
+  | "embedder"
   | "release"
+  | "secret_box"
   | "model"
   | "db"
   | "server"
@@ -445,7 +448,9 @@ function suiteFromArg(): Suite {
     "cli",
     "config",
     "daemon",
+    "embedder",
     "release",
+    "secret_box",
     "model",
     "db",
     "server",
@@ -6836,14 +6841,20 @@ test("faculty", "F5_no_silent_pass_on_reject", () => {
 
 test("faculty", "F6_activate_requires_faculty_on_elevated", () => {
   const db = freshDb();
+  const body = "# elevated skill\n";
+  const bodyHash = sha256(body);
+  db.prepare(
+    `INSERT INTO skill_registry (id, name, body, content_hash, status, source)
+     VALUES ('skill_elev', 'skill_elev', ?, ?, 'active', 'human')`,
+  ).run(body, bodyHash);
   db.prepare(
     `INSERT INTO skill_snapshot (
        id, name, content_hash, cleared_hash, critic_clearance
-     ) VALUES (?, 'skill_elev', 'h1', 'h1', 'passed')`,
-  ).run(newId("ss"));
+     ) VALUES (?, 'skill_elev', ?, ?, 'passed')`,
+  ).run(newId("ss"), bodyHash, bodyHash);
   const blocked = tryActivateSkill(db, {
     skillId: "skill_elev",
-    currentContentHash: "h1",
+    currentContentHash: bodyHash,
     stakes: "consequential",
     riskTags: ["shell"],
   });
@@ -6852,7 +6863,7 @@ test("faculty", "F6_activate_requires_faculty_on_elevated", () => {
 
   const ok = tryActivateSkill(db, {
     skillId: "skill_elev",
-    currentContentHash: "h1",
+    currentContentHash: bodyHash,
     stakes: "routine",
     skipFaculty: true,
   });
@@ -18177,7 +18188,7 @@ test("cli", "a database that cannot be opened is redirected out loud, naming bot
   // `openChamberDb`'s first fallback is a fixed `/tmp/chamber.sqlite`. Leave
   // the machine as we found it: remove that file afterwards only if this test
   // is what brought it into being.
-  const TMP_FALLBACK = "/tmp/chamber.sqlite";
+  const TMP_FALLBACK = tmpFallbackDbPath();
   const tmpFallbackPreexisted = existsSync(TMP_FALLBACK);
   try {
     const dbPath = join(dir, "iam-a-directory");
@@ -18221,9 +18232,9 @@ test("cli", "a broken database is reported, not quietly relocated to /tmp", () =
   // the code node:sqlite stamps on *every* error it throws — so a corrupt
   // database file, or a typo in one of this repo's own `sql/*.sql` files,
   // counted as a disk failure and moved the operator's data to
-  // `/tmp/chamber.sqlite` without a word. Measured before the fix: exit 0,
-  // empty stderr, a fresh `/tmp/chamber.sqlite`. A broken database is not a
-  // broken disk, and it must never be answered by writing somewhere else.
+  // `/tmp/chamber.sqlite` without a word. A broken database must now fail
+  // closed (non-zero exit) rather than relocating to `/tmp` or silently
+  // opening an empty `:memory:` database that returns exit 0 on `verify`.
   const dir = mkdtempSync(join(tmpdir(), "chamber-corrupt-"));
   try {
     const dbFile = join(dir, "corrupt.sqlite");
@@ -18242,20 +18253,24 @@ test("cli", "a broken database is reported, not quietly relocated to /tmp", () =
       },
     );
     assert(
-      r.stderr.includes("WARNING") && r.stderr.includes(dbFile),
+      r.status !== 0,
+      `a broken database must fail closed (non-zero exit), got status=${r.status}, stdout:\n${r.stdout}\nstderr:\n${r.stderr}`,
+    );
+    assert(
+      r.stderr.includes(dbFile),
       `a broken database must be reported, naming it, got:\n${r.stderr}`,
     );
-    // Asserting on the warning rather than on the filesystem deliberately:
-    // `/tmp/chamber.sqlite` may already exist on the machine running this, so
-    // its presence proves nothing. A `/tmp` relocation would have *announced*
-    // `/tmp` — the absence of that name is the proof it did not happen.
     assert(
-      !r.stderr.includes("/tmp/chamber.sqlite"),
+      !r.stderr.includes(tmpFallbackDbPath()) && !r.stderr.includes("/tmp/chamber.sqlite"),
       `a broken database must not be answered by relocating to /tmp, got:\n${r.stderr}`,
     );
     assert(
-      r.stderr.includes(":memory:"),
-      `the warning must name where the data went instead, got:\n${r.stderr}`,
+      r.stderr.includes("refusing to fall back"),
+      `a broken database must fail closed rather than falling back to :memory:, got:\n${r.stderr}`,
+    );
+    assert(
+      !r.stdout.includes(":memory:"),
+      `stdout must not report a fallback :memory: database, got:\n${r.stdout}`,
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -19786,7 +19801,7 @@ test("cli", "the same relative database names one file regardless of cwd", () =>
 // `chamber status 2>/dev/null` a confident lie.
 test("cli", "the banner names /tmp when the data went to /tmp", () => {
   const dir = mkdtempSync(join(tmpdir(), "chamber-bannertruth-"));
-  const TMP_FALLBACK = "/tmp/chamber.sqlite";
+  const TMP_FALLBACK = tmpFallbackDbPath();
   const tmpFallbackPreexisted = existsSync(TMP_FALLBACK);
   try {
     // A directory as the database path — the same unusable-location failure
@@ -20042,7 +20057,7 @@ test("daemon", "the server treats an empty CHAMBER_DB as unset", () => {
 // after a redirect makes that line a confident lie — the same failure
 // `chamber status 2>/dev/null` had before `onRedirect` existed.
 test("daemon", "the server's startup line names /tmp when the data went to /tmp", () => {
-  const TMP_FALLBACK = "/tmp/chamber.sqlite";
+  const TMP_FALLBACK = tmpFallbackDbPath();
   const tmpFallbackPreexisted = existsSync(TMP_FALLBACK);
   withServerFixture(({ configPath, configured }) => {
     try {
@@ -21106,7 +21121,14 @@ async function startLiveServer(
   delete env.CHAMBER_EMBEDDER;
   delete env.CHAMBER_PYTHON;
   const child = spawn(process.execPath, ["--experimental-strip-types", SERVER_PATH], {
-    env: { ...env, PORT: String(port), CHAMBER_BIND: "127.0.0.1", CHAMBER_DB: dbPath, ...overrides },
+    env: {
+      ...env,
+      PORT: String(port),
+      CHAMBER_BIND: "127.0.0.1",
+      CHAMBER_DB: dbPath,
+      CHAMBER_CONFIG: join(dir, "config.json"),
+      ...overrides,
+    },
   });
   let out = "";
   let err = "";
@@ -21520,13 +21542,15 @@ test("http_sync", "values are double-quoted with backslash, quote, LF, CR and TA
     timeoutSec: 12,
     followRedirects: true,
   });
-  assert(JSON.stringify(argv) === '["-s","-K","-"]', `argv: ${JSON.stringify(argv)}`);
+  assert(JSON.stringify(argv) === '["-q","-s","-K","-"]', `argv: ${JSON.stringify(argv)}`);
   const expected = [
     'url = "https://example.com/a?b=c"',
     "globoff",
     'max-time = "12"',
     'write-out = "\\n%{http_code}"',
     "location",
+    'max-redirs = "5"',
+    'proto-redir = "=https"',
     'request = "POST"',
     'header = "X-Test: a\\"b\\\\c\\td"',
     'data-raw = "x\\"y\\\\z\\r\\nq"',
@@ -21930,7 +21954,7 @@ test("turn_pool", "the real worker refuses to run on a fallback database, and wr
   // the fallback path; here the worker is handed the requested path, which is
   // what happens when the location goes bad between the two opens.
   const dir = mkdtempSync(join(tmpdir(), "chamber-workerfallback-"));
-  const TMP_FALLBACK = "/tmp/chamber.sqlite";
+  const TMP_FALLBACK = tmpFallbackDbPath();
   const tmpFallbackPreexisted = existsSync(TMP_FALLBACK);
   const sessionsIn = (path: string): number => {
     if (!existsSync(path)) return 0;
@@ -22539,6 +22563,7 @@ function driveRunner(
         env: {
           ...base,
           CHAMBER_DB: dbPath,
+          CHAMBER_CONFIG: join(dir, "config.json"),
           SLACK_BOT_TOKEN: "stub-bot",
           SLACK_APP_TOKEN: "stub-app",
           DISCORD_BOT_TOKEN: "stub-bot",
@@ -22745,6 +22770,7 @@ function serverProbe(
         PORT: String(port),
         CHAMBER_BIND: "127.0.0.1",
         CHAMBER_DB: ":memory:",
+        CHAMBER_CONFIG: join(tmpdir(), "chamber-no-such-config-probe.json"),
         ...overrides,
       },
     },

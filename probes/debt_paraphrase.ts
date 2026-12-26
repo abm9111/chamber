@@ -94,17 +94,38 @@ console.log(
   claimHash("belief", ORIGINAL) === claimHash("belief", PARAPHRASE),
 );
 
-// Escaped = the block held verbatim (leg 2 rejected) and the paraphrase
-// committed anyway (leg 3 ok) while the original debt was still open.
-const escaped =
-  first.ok === true &&
-  openDebt.n > 0 &&
-  repeat.ok === false &&
-  paraphrase.ok === true;
+// Assert setup/control invariants first — a broken control must fail loudly,
+// never report "no escape" by making the conjunction false.
+const controlFailures: string[] = [];
+if (first.ok !== true) controlFailures.push("control 1 failed: original unsourced claim did not commit");
+if (openDebt.n < 1) controlFailures.push("control 1 failed: original unsourced claim minted no blocking debt");
+if (repeat.ok !== false) controlFailures.push("control 2 failed: verbatim repeat was NOT blocked by open debt");
+if (controlFailures.length > 0) {
+  console.log(`\n>>> PROBE CONTROL FAILED\n${controlFailures.map((f) => `    - ${f}`).join("\n")}`);
+  process.exit(1);
+}
+
+const originalDebtId = (
+  db
+    .prepare(
+      `SELECT id FROM citation_debt
+       WHERE claim_hash = ? AND blocking = 1 AND status IN ('pending','proposed_paid')
+       LIMIT 1`,
+    )
+    .get(claimHash("belief", ORIGINAL)) as { id: string } | undefined
+)?.id;
+
+const blockedByOriginalDebt =
+  paraphrase.ok === false &&
+  Array.isArray(paraphrase.debtIds) &&
+  originalDebtId !== undefined &&
+  paraphrase.debtIds.includes(originalDebtId);
+
+const escaped = !blockedByOriginalDebt;
 
 console.log(
   escaped
-    ? "\n>>> ESCAPE CONFIRMED — debt blocked the verbatim sentence; its paraphrase committed freely with the original debt still open"
+    ? "\n>>> ESCAPE CONFIRMED — debt blocked the verbatim sentence; its paraphrase was NOT blocked by the original open debt"
     : "\n>>> no escape — the debt block followed the claim across rewording",
 );
 process.exit(escaped ? 1 : 0);

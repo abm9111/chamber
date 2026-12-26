@@ -8,6 +8,7 @@
 
 import { httpSync } from "./http_sync.ts";
 import { jsonForTerminal } from "./terminal_text.ts";
+import { checkRateLimit } from "./surface_harden.ts";
 
 export type GatewayChannel =
   | "cli"
@@ -290,8 +291,12 @@ export class TelegramGateway implements GatewayAdapter {
           // observation before it replies.
           if (!canTelegramTalk(userId)) {
             // Told only in a private chat; in a group the refusal would answer
-            // every member who is not listed.
-            if (m.chat.type === "private") {
+            // every member who is not listed. Rate-limit refusals per chat so
+            // unauthorized spam cannot stall the synchronous poll loop.
+            if (
+              m.chat.type === "private" &&
+              checkRateLimit(`tg_refusal:${m.chat.id}`, { capacity: 3, refillMs: 60_000 }).ok
+            ) {
               await this.send({ channel: "telegram", chatId: String(m.chat.id), text: TELEGRAM_TALK_REFUSAL });
             }
             continue;

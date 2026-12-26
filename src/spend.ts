@@ -51,17 +51,34 @@ export interface SpendWindowReport {
   alert: null | { thresholdUsdMicros: number; message: string };
 }
 
+function requireFiniteNonNeg(val: number, label: string): number {
+  if (!Number.isFinite(val) || val < 0) {
+    throw new Error(`spend: ${label} must be a finite non-negative number (got ${val})`);
+  }
+  return val;
+}
+
 function toMicros(input: RecordSpendInput): number {
   if (typeof input.costUsdMicros === "number") {
-    return Math.max(0, Math.floor(input.costUsdMicros));
+    return Math.floor(requireFiniteNonNeg(input.costUsdMicros, "costUsdMicros"));
   }
   if (typeof input.costUsd === "number") {
-    return Math.max(0, Math.round(input.costUsd * 1_000_000));
+    const usd = requireFiniteNonNeg(input.costUsd, "costUsd");
+    return Math.round(requireFiniteNonNeg(usd * 1_000_000, "costUsdMicros"));
   }
   return 0;
 }
 
 export function recordSpend(db: DatabaseSync, input: RecordSpendInput): string {
+  const inputTokens =
+    input.inputTokens !== undefined
+      ? Math.floor(requireFiniteNonNeg(input.inputTokens, "inputTokens"))
+      : 0;
+  const outputTokens =
+    input.outputTokens !== undefined
+      ? Math.floor(requireFiniteNonNeg(input.outputTokens, "outputTokens"))
+      : 0;
+  const micros = toMicros(input);
   const id = newId("sp");
   db.prepare(
     `INSERT INTO spend_event (
@@ -73,9 +90,9 @@ export function recordSpend(db: DatabaseSync, input: RecordSpendInput): string {
     input.channel,
     input.model ?? null,
     input.modelFamily ?? null,
-    input.inputTokens ?? 0,
-    input.outputTokens ?? 0,
-    toMicros(input),
+    inputTokens,
+    outputTokens,
+    micros,
     input.turnId ?? null,
     input.sessionId ?? null,
     input.profileId ?? null,
@@ -129,7 +146,14 @@ export function spendLastHours(
       `SELECT value FROM approval_policy WHERE key = 'spend_alert_usd_micros_24h'`,
     )
     .get() as { value: string } | undefined;
-  const threshold = thresholdRow ? parseInt(thresholdRow.value, 10) : 5_000_000;
+  const parsedThreshold =
+    thresholdRow && thresholdRow.value.trim() !== ""
+      ? Number(thresholdRow.value)
+      : 5_000_000;
+  const threshold =
+    Number.isFinite(parsedThreshold) && parsedThreshold >= 0
+      ? Math.floor(parsedThreshold)
+      : 5_000_000;
 
   let alert: SpendWindowReport["alert"] = null;
   if (hours >= 24 && totalCostUsdMicros >= threshold) {
@@ -171,14 +195,18 @@ export function assertSpendBudget(
 ): { ok: true; report: SpendWindowReport } | { ok: false; reason: string; report: SpendWindowReport } {
   const report = spendLastHours(db, opts.hours ?? 24);
   const capRaw = process.env.CHAMBER_SPEND_CAP_USD;
-  if (capRaw == null || capRaw === "") {
+  if (capRaw == null || capRaw.trim() === "") {
     return { ok: true, report };
   }
-  const cap = Number(capRaw);
+  const cap = Number(capRaw.trim());
   if (!Number.isFinite(cap) || cap < 0) {
-    return { ok: true, report };
+    return {
+      ok: false,
+      reason: `invalid CHAMBER_SPEND_CAP_USD (${JSON.stringify(capRaw)}) — failing closed`,
+      report,
+    };
   }
-  if (report.totalCostUsd >= cap) {
+  if (!Number.isFinite(report.totalCostUsd) || report.totalCostUsd >= cap) {
     return {
       ok: false,
       reason: `24h spend $${report.totalCostUsd.toFixed(3)} ≥ cap $${cap.toFixed(3)} (CHAMBER_SPEND_CAP_USD)`,

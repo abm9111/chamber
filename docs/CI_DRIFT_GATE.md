@@ -77,10 +77,11 @@ jobs:
           database: .chamber/chamber.sqlite   # must persist across runs
 ```
 
-The action pins the npm version it runs (`version` input) so your CI never
-floats on this project's latest release. Its `report` output carries the
-full `verify --json` object. This repo's own CI runs the action against its
-own docs (`.github/workflows/action-selftest.yml`).
+The action runs the repository code at the ref you pinned in `uses:` directly
+(no `npx`, no `npm install`, zero runtime dependencies), so your CI runs the
+exact release you pinned. Its `report` output carries the full `verify --json`
+object. This repo's own CI runs the action against its own docs
+(`.github/workflows/action-selftest.yml`).
 
 Without the action, the same gate by hand:
 

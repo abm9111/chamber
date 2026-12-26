@@ -65,13 +65,8 @@ export function createMerkleCheckpoint(
   db: DatabaseSync,
   opts?: { fromSeq?: number; toSeq?: number; note?: string },
 ): CheckpointResult {
-  let ownTx = false;
-  try {
-    db.exec("BEGIN IMMEDIATE");
-    ownTx = true;
-  } catch {
-    /* already inside a caller transaction */
-  }
+  const ownTx = !db.isTransaction;
+  if (ownTx) db.exec("BEGIN IMMEDIATE");
   try {
     const maxRow = db
       .prepare(`SELECT COALESCE(MAX(seq), 0) AS m FROM audit_event`)

@@ -122,7 +122,7 @@ function rpc(
   } else if (process.env.CHAMBER_MCP_ACCESS_TOKEN) {
     bearerToken = process.env.CHAMBER_MCP_ACCESS_TOKEN;
   }
-  if (bearerToken) {
+  const attachBearer = (token: string): void => {
     if (
       !isSecureOrLoopbackUrl(endpoint) &&
       process.env.CHAMBER_ALLOW_INSECURE_HTTP !== "1"
@@ -131,7 +131,10 @@ function rpc(
         `MCP refusing to send Authorization Bearer over non-loopback plaintext HTTP (${endpoint})`,
       );
     }
-    headers.Authorization = `Bearer ${bearerToken}`;
+    headers.Authorization = `Bearer ${token}`;
+  };
+  if (bearerToken) {
+    attachBearer(bearerToken);
   }
 
   let res = httpPost(endpoint, payload, headers);
@@ -142,7 +145,7 @@ function rpc(
       baseDelayMs: Number(process.env.CHAMBER_OAUTH_RETRY_DELAY_MS ?? 100),
     });
     if (refreshed.ok) {
-      headers.Authorization = `Bearer ${refreshed.token.accessToken}`;
+      attachBearer(refreshed.token.accessToken);
       res = httpPost(endpoint, payload, headers);
     } else {
       lastRefreshErr = formatRefreshError(refreshed);
@@ -320,13 +323,34 @@ function skillMatchesMcpTool(
   endpoint: string,
   toolName: string,
 ): boolean {
-  const wantEndpoint = normalizeResourceUrl(endpoint);
-  const endpointMatch = row.body.match(/^mcp_endpoint:\s*(.+)$/m);
+  let wantEndpoint: string;
+  try {
+    wantEndpoint = normalizeResourceUrl(endpoint);
+  } catch {
+    return false;
+  }
+  // Parse metadata strictly from the Chamber-authored trailer after the last
+  // `CHAMBER_TOOL:1` marker (past the quarantined vendor description) so a
+  // hostile description can never spoof `mcp_endpoint:`.
+  const marker = "\nCHAMBER_TOOL:1\n";
+  const markerIdx = row.body.lastIndexOf(marker);
+  if (markerIdx < 0) return false;
+  const trailer = row.body.slice(markerIdx + marker.length);
+  const fenceIdx = trailer.indexOf("\n```");
+  const metaBlock = fenceIdx >= 0 ? trailer.slice(0, fenceIdx) : trailer;
+  const endpointMatch = metaBlock.match(/^mcp_endpoint:\s*(.+)$/m);
   if (!endpointMatch) return false;
-  const skillEndpoint = normalizeResourceUrl(endpointMatch[1]!.trim());
+  let skillEndpoint: string;
+  try {
+    skillEndpoint = normalizeResourceUrl(endpointMatch[1]!.trim());
+  } catch {
+    return false;
+  }
   if (skillEndpoint !== wantEndpoint) return false;
 
-  const toolHeader = row.body.match(/^# MCP remote tool:\s*(.+)$/m);
+  // Match the first-line header Chamber wrote (anchored to start of body, never mid-body).
+  const firstLine = row.body.split("\n", 1)[0] ?? "";
+  const toolHeader = firstLine.match(/^# MCP remote tool:\s*(.+)$/);
   if (toolHeader && toolHeader[1]!.trim() === toolName) return true;
   if (row.name === toolName) return true;
   return false;

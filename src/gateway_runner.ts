@@ -130,25 +130,30 @@ let sharedGatewayDb: DatabaseSync | null = null;
 function getGatewayDb(): DatabaseSync {
   if (!sharedGatewayDb) {
     sharedGatewayDb = openGatewayDb();
-    const close = (): void => {
-      try {
-        sharedGatewayDb?.close();
-      } catch {
-        /* ignore */
-      }
-      sharedGatewayDb = null;
-    };
-    process.once("SIGINT", close);
-    process.once("SIGTERM", close);
   }
   return sharedGatewayDb;
 }
 
-function gatedTurn(message: string, channel: string, chatId: string): string {
+function closeGatewayDb(): void {
+  if (!sharedGatewayDb) return;
+  try {
+    sharedGatewayDb.close();
+  } catch {
+    /* ignore */
+  }
+  sharedGatewayDb = null;
+}
+
+function gatedTurn(
+  message: string,
+  channel: string,
+  chatId: string,
+  userId?: string,
+): string {
   const model = syncCompletionAvailable();
   if (!model.ok) return `turn unavailable: ${model.reason}`;
 
-  const rl = checkRateLimit(surfaceRateKey(channel, chatId, chatId));
+  const rl = checkRateLimit(surfaceRateKey(channel, chatId, userId ?? chatId));
   if (!rl.ok) {
     return `rate limited — retry in ${Math.ceil((rl.retryAfterMs ?? 5_000) / 1000)}s`;
   }
@@ -279,17 +284,30 @@ async function main(): Promise<void> {
     `Chamber gateway starting: ${adapters.map((a) => a.name).join(", ")}`,
   );
 
+  let shuttingDown = false;
+  const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void Promise.allSettled(adapters.map((a) => a.stop?.())).finally(() => {
+      closeGatewayDb();
+      process.exit(0);
+    });
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+
   await Promise.all(
     adapters.map((adapter) =>
       adapter.start(async (msg) => {
         try {
-          return gatedTurn(msg.text, msg.channel, msg.chatId);
+          return gatedTurn(msg.text, msg.channel, msg.chatId, msg.userId);
         } catch (e) {
           return `Chamber error: ${String(e).slice(0, 200)}`;
         }
       }),
     ),
   );
+  closeGatewayDb();
 }
 
 /**

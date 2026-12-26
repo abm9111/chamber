@@ -63,7 +63,8 @@ function toMicros(input: RecordSpendInput): number {
     return Math.floor(requireFiniteNonNeg(input.costUsdMicros, "costUsdMicros"));
   }
   if (typeof input.costUsd === "number") {
-    return Math.round(requireFiniteNonNeg(input.costUsd, "costUsd") * 1_000_000);
+    const usd = requireFiniteNonNeg(input.costUsd, "costUsd");
+    return Math.round(requireFiniteNonNeg(usd * 1_000_000, "costUsdMicros"));
   }
   return 0;
 }
@@ -145,7 +146,10 @@ export function spendLastHours(
       `SELECT value FROM approval_policy WHERE key = 'spend_alert_usd_micros_24h'`,
     )
     .get() as { value: string } | undefined;
-  const parsedThreshold = thresholdRow ? Number(thresholdRow.value) : 5_000_000;
+  const parsedThreshold =
+    thresholdRow && thresholdRow.value.trim() !== ""
+      ? Number(thresholdRow.value)
+      : 5_000_000;
   const threshold =
     Number.isFinite(parsedThreshold) && parsedThreshold >= 0
       ? Math.floor(parsedThreshold)

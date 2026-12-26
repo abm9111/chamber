@@ -15,6 +15,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { newId, sha256 } from "./hash.ts";
 import {
+  MERKLE_ALG,
   MMR_ALG,
   bagPeaks,
   merkleParent,
@@ -291,6 +292,21 @@ export function verifyMmrInclusion(proof: ReturnType<typeof proveMmrInclusion>):
     proof.leafSeq > proof.peak.toSeq
   ) {
     return { ok: false, reason: "leafSeq outside peak bounds" };
+  }
+  if (proof.peakProof.algorithm !== MERKLE_ALG) {
+    return {
+      ok: false,
+      reason: `peakProof algorithm must be ${MERKLE_ALG}, got ${proof.peakProof.algorithm}`,
+    };
+  }
+  if (proof.peakProof.leafCount !== 2 ** proof.peak.height) {
+    return {
+      ok: false,
+      reason: `peakProof leafCount ${proof.peakProof.leafCount} != 2^${proof.peak.height}`,
+    };
+  }
+  if (proof.peakProof.rootHash !== proof.peak.hash) {
+    return { ok: false, reason: "peakProof rootHash mismatch" };
   }
   if (proof.peakProof.leafHash !== proof.leafHash) {
     return { ok: false, reason: "peakProof leafHash mismatch" };

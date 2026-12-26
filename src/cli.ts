@@ -209,14 +209,12 @@ function dbPath(): string {
 /**
  * Open the resolved database.
  *
- * `openChamberDb` creates the parent directory, and on a location it cannot
- * use falls back to `/tmp/chamber.sqlite` then `:memory:` — announcing every
- * such redirect on stderr, naming both paths. This catch is the last one:
- * anything that reaches it (a corrupt database, a broken `sql/*.sql`) is a
- * failure `openChamberDb` deliberately refuses to relocate. Dropping into
- * `:memory:` here keeps a command from dying outright, but it must not do so
- * quietly — every write this run makes is discarded at exit, and `banner()`
- * would otherwise still print the durable path it never opened.
+ * `openChamberDb` creates the parent directory, and on an unusable location
+ * falls back to a per-UID temp database then `:memory:` — announcing every
+ * such redirect on stderr, naming both paths. Anything that reaches this catch
+ * (a corrupt database, ownership refusal, or broken `sql/*.sql`) fails closed
+ * with exit code 1 rather than dropping into `:memory:`, which would mask
+ * corruption or drift with a green exit 0.
  *
  * `openChamberDb`'s own fallbacks needed the same treatment and were not
  * getting it. The `:memory:` leg below repoints `resolvedDbPath`, so `banner()`

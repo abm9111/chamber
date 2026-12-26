@@ -89,6 +89,21 @@ function numberWordValue(word: string): number | undefined {
   return d >= 2 && u >= 1 ? d * 10 + u : undefined;
 }
 /**
+ * True when a spelled number word at `index` in normalized `text` is directly
+ * preceded by a minus sign (ignoring inline markup SEP `\uE000`) and not glued
+ * to a preceding word/quantity token (e.g. `twenty-five` or `10%-five`).
+ */
+function hasSpelledLeadingMinus(text: string, index: number): boolean {
+  let p = index - 1;
+  while (p >= 0 && text[p] === SEP) p--;
+  if (p < 0 || text[p] !== "-") return false;
+  let before = p - 1;
+  while (before >= 0 && text[before] === SEP) before--;
+  if (before < 0) return true;
+  return !/[\p{L}\p{N}%°+)\]]/u.test(text[before]!);
+}
+
+/**
  * Does the passage spell out the count `n`? Each spelled number is read whole,
  * so "five" inside "fifty-five" is 55, not 5 — a word search let "fifty-five"
  * satisfy "5" and "seventy-seven" satisfy "seventy" (self-review).
@@ -96,14 +111,14 @@ function numberWordValue(word: string): number | undefined {
 function spelledFound(haystack: string, n: number): boolean {
   for (const m of haystack.matchAll(NUMBER_WORD)) {
     // "-five" is minus five, as "-5" is: not a count of five.
-    if (haystack[m.index - 1] === "-" && !/[\p{L}\p{N}]/u.test(haystack[m.index - 2] ?? "")) continue;
+    if (hasSpelledLeadingMinus(haystack, m.index)) continue;
     if (numberWordValue(m[0]) === n) return true;
   }
   return false;
 }
 function spelledNegativeFound(haystack: string, n: number): boolean {
   for (const m of haystack.matchAll(NUMBER_WORD)) {
-    if (haystack[m.index - 1] === "-" && !/[\p{L}\p{N}]/u.test(haystack[m.index - 2] ?? "")) {
+    if (hasSpelledLeadingMinus(haystack, m.index)) {
       if (numberWordValue(m[0]) === n) return true;
     }
   }
@@ -340,9 +355,7 @@ export function specificTerms(claim: string, opts: TermOptions = {}): string[] {
   });
   for (const m of text.matchAll(NUMBER_WORD)) {
     const word = m[0].toLowerCase().replace(" ", "-");
-    const hasLeadingMinus =
-      text[m.index - 1] === "-" && !/[\p{L}\p{N}]/u.test(text[m.index - 2] ?? "");
-    add(hasLeadingMinus ? `-${word}` : word);
+    add(hasSpelledLeadingMinus(text, m.index) ? `-${word}` : word);
   }
   for (const m of text.matchAll(NUMBER)) add(bareNumber(m[0]));
   for (const m of text.matchAll(NAME)) {

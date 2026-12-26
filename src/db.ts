@@ -328,6 +328,27 @@ export function tmpFallbackDbPath(uid: number | undefined = process.getuid?.()):
   return join(tmpdir(), tag, "chamber.sqlite");
 }
 
+function assertOwnedDirectory(
+  dir: string,
+  uid: number | undefined = process.getuid?.(),
+): void {
+  if (process.platform === "win32" || uid === undefined) return;
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(
+      `openChamberDb: refusing to use non-directory or symlink parent ${dir}`,
+    );
+  }
+  if (st.uid !== uid) {
+    throw new Error(
+      `openChamberDb: refusing to use directory ${dir} owned by another user (uid ${st.uid})`,
+    );
+  }
+  if ((st.mode & GROUP_AND_OTHER_BITS) !== 0) {
+    chmodSync(dir, 0o700);
+  }
+}
+
 function assertOwnedDatabaseFile(
   path: string,
   uid: number | undefined = process.getuid?.(),
@@ -414,16 +435,20 @@ export function openChamberDb(
     );
   }
 
+  const tmpFallback = tmpFallbackDbPath();
   const candidates =
     path === ":memory:"
       ? [":memory:"]
-      : [path, tmpFallbackDbPath(), ":memory:"];
+      : [path, tmpFallback, ":memory:"];
 
   let lastErr: unknown;
   for (const p of candidates) {
     try {
       if (p !== ":memory:") {
         mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+        if (p === tmpFallback) {
+          assertOwnedDirectory(dirname(p));
+        }
         secureDatabaseFile(p);
         assertOwnedDatabaseFile(p);
       }

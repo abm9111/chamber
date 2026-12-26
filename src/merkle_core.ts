@@ -178,6 +178,27 @@ export function proveMmrInclusionOverLeaves(
   };
 }
 
+function expectedMmrProofDepth(leafIndex: number, leafCount: number): number {
+  const peaks: { height: number; startIdx: number; endIdx: number }[] = [];
+  let offset = 0;
+  let rem = leafCount;
+  while (rem > 0) {
+    const height = Math.floor(Math.log2(rem));
+    const size = 2 ** height;
+    peaks.push({ height, startIdx: offset, endIdx: offset + size - 1 });
+    offset += size;
+    rem -= size;
+  }
+  peaks.sort((a, b) => a.height - b.height);
+  const peakPos = peaks.findIndex(
+    (p) => p.startIdx <= leafIndex && leafIndex <= p.endIdx,
+  );
+  if (peakPos < 0) return -1;
+  const peak = peaks[peakPos]!;
+  const bagSiblings = (peakPos > 0 ? 1 : 0) + (peaks.length - 1 - peakPos);
+  return peak.height + bagSiblings;
+}
+
 /** Verify an inclusion proof against an expected root. */
 export function verifyInclusionProof(
   proof: InclusionProof,
@@ -210,16 +231,18 @@ export function verifyInclusionProof(
       reason: "siblings and wasRight length mismatch",
     };
   }
-  if (proof.algorithm === MERKLE_ALG) {
-    const expectedDepth =
-      proof.leafCount === 1 ? 0 : Math.ceil(Math.log2(proof.leafCount));
-    if (proof.siblings.length !== expectedDepth) {
-      return {
-        ok: false,
-        computedRoot: "",
-        reason: `proof depth ${proof.siblings.length} does not match expected ${expectedDepth}`,
-      };
-    }
+  const expectedDepth =
+    proof.algorithm === MERKLE_ALG
+      ? proof.leafCount === 1
+        ? 0
+        : Math.ceil(Math.log2(proof.leafCount))
+      : expectedMmrProofDepth(proof.leafIndex, proof.leafCount);
+  if (proof.siblings.length !== expectedDepth) {
+    return {
+      ok: false,
+      computedRoot: "",
+      reason: `proof depth ${proof.siblings.length} does not match expected ${expectedDepth}`,
+    };
   }
   if (!HEX64.test(proof.leafHash)) {
     return {

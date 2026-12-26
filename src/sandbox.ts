@@ -104,6 +104,8 @@ function runtimeBindFor(cmd: string): string[] {
     prefix === home ||
     home.startsWith(`${prefix}/`) ||
     prefix === resolve(home, ".local") ||
+    prefix === resolve(home, ".local", "share") ||
+    prefix === resolve(home, ".local", "share", "chamber") ||
     (segments.length === 2 && (segments[0] === "home" || segments[0] === "Users"))
   ) {
     return [];

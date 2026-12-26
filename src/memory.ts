@@ -368,13 +368,8 @@ export function resolveMemoryProposal(
   decision: "accepted" | "rejected",
   by = "human",
 ): boolean {
-  let ownTx = false;
-  try {
-    db.exec("BEGIN IMMEDIATE");
-    ownTx = true;
-  } catch {
-    /* already inside caller transaction */
-  }
+  const ownTx = !db.isTransaction;
+  if (ownTx) db.exec("BEGIN IMMEDIATE");
   try {
     const row = db
       .prepare(

@@ -156,7 +156,7 @@ async function openaiComplete(
   // file-sourced base, so the two cannot drift apart.
   const local = isLoopbackBase(base);
   const key = process.env.CHAMBER_API_KEY;
-  if (!local && !base.startsWith("https://") && process.env.CHAMBER_ALLOW_INSECURE_HTTP !== "1") {
+  if (!local && !/^https:\/\//i.test(base) && process.env.CHAMBER_ALLOW_INSECURE_HTTP !== "1") {
     throw new Error(
       `CHAMBER_MODEL=openai requires https:// for a non-loopback base (${base})`,
     );
@@ -208,7 +208,7 @@ async function openaiComplete(
             if (done) break;
             body += dec.decode(value, { stream: true });
           }
-          void reader.cancel();
+          void reader.cancel().catch(() => {});
         } else {
           body = (await res.text()).slice(0, 1024);
         }

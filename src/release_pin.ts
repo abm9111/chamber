@@ -1096,7 +1096,7 @@ export function pinRelease(opts: PinOptions): PinOutcome {
       ? `${opts.releaseDir} is already on ${opts.tag} (${short})`
       : `${opts.releaseDir} is on ${opts.tag} (${short})`,
   );
-  out.push(`the release runs: node bin/chamber.js --version printed ${jsonForTerminal(version)} (tried in a throwaway clone before the checkout moved)`);
+  out.push(`the release runs: node bin/chamber.js --version printed ${jsonForTerminal(version).slice(1, -1)} (tried in a throwaway clone before the checkout moved)`);
   // A pin that worked says if the snapshot job is not on this release. A pin
   // that failed says nothing about it: the checkout may not have moved.
   const noteSnapshot = (): void => {

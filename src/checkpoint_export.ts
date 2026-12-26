@@ -37,13 +37,8 @@ export interface CheckpointReceipt {
 }
 
 export function buildCheckpointReceipt(db: DatabaseSync): CheckpointReceipt {
-  let startedTx = false;
-  try {
-    db.exec("BEGIN");
-    startedTx = true;
-  } catch {
-    // Already inside a caller transaction; read on the caller's snapshot.
-  }
+  const startedTx = !db.isTransaction;
+  if (startedTx) db.exec("BEGIN");
   try {
     const mmr = getIncrementalRoot(db);
     const chain = verifyAuditChain(db);

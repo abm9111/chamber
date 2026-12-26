@@ -366,13 +366,8 @@ export function waiveDebt(
   if (!reason.trim()) {
     throw new Error("waiving a debt requires a reason — it is the whole record");
   }
-  let ownTx = false;
-  try {
-    db.exec("BEGIN IMMEDIATE");
-    ownTx = true;
-  } catch {
-    /* already inside caller transaction */
-  }
+  const ownTx = !db.isTransaction;
+  if (ownTx) db.exec("BEGIN IMMEDIATE");
   try {
     const r = db
       .prepare(

@@ -164,8 +164,13 @@ probe_exit() {
   test_rc=$?
   printf '%s\n' "$test_out" | tail -2
   echo "test exit code: $test_rc"
-  tsc_out=$(./node_modules/.bin/tsc --noEmit 2>&1 || npx tsc --noEmit 2>&1)
-  tsc_rc=$?
+  if [ -x ./node_modules/.bin/tsc ]; then
+    tsc_out=$(./node_modules/.bin/tsc --noEmit 2>&1)
+    tsc_rc=$?
+  else
+    tsc_out=$(npx tsc --noEmit 2>&1)
+    tsc_rc=$?
+  fi
   tsc_errs=$(printf '%s\n' "$tsc_out" | grep -c "error TS" || true)
   echo "typecheck exit code: $tsc_rc (errors: $tsc_errs)"
   echo

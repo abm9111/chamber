@@ -316,7 +316,7 @@ async function main(): Promise<void> {
         // so third-party users cannot spoof `pw_<hex>` messages to trick approvers.
         if (!client.user || reaction.message.author?.id !== client.user.id) return;
         const opsChannel = process.env.CHAMBER_DISCORD_OPS_CHANNEL?.trim();
-        if (opsChannel && reaction.message.channelId !== opsChannel) return;
+        if (!opsChannel || reaction.message.channelId !== opsChannel) return;
 
         const emoji = reaction.emoji.name;
         if (emoji !== "✅" && emoji !== "❌") return;

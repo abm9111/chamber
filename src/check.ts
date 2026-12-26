@@ -496,7 +496,7 @@ function judgeIndexed(
   const { title, body } = splitFrontmatter(read.text);
   const passages = body.trim() === "" ? [] : splitPassages(body);
   if (passages.length === 0) return refuse(`${src}: empty body — nothing to judge`);
-  const docTitle = title ?? held.rel.replace(/\.(?:md|markdown)$/i, "");
+  const docTitle = title ?? held.rel.replace(/\.(?:md|markdown|mdx)$/i, "");
   const all: Row[] = passages.map((p) => ({
     id: `disk:${target.path}#p${p.index}`,
     ref: `${held.rel}#p${p.index}`,

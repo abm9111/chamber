@@ -87,8 +87,34 @@ function tokenize(text: string): string[] {
     .replace(/[‘’]/g, "'")
     // Collapse thousands separators (1,000 -> 1000) before splitting on non-alnum.
     .replace(/(\d),(?=\d{3}(?!\d))/g, "$1")
-    .split(/[^a-z0-9']+/)
+    .split(/[^a-z0-9'.]+/)
+    .map((t) => t.replace(/^\.+|\.+$/g, ""))
     .filter(Boolean);
+}
+
+function readAtom(
+  tokens: readonly string[],
+  idx: number,
+): { value: number; next: number } | null {
+  const t = tokens[idx];
+  if (t === undefined) return null;
+  if (/^\d+(?:\.\d+)?$/.test(t)) {
+    return { value: Number(t), next: idx + 1 };
+  }
+  if (TENS[t] !== undefined) {
+    const tens = TENS[t]!;
+    const next = tokens[idx + 1];
+    const unit = next === undefined ? undefined : UNITS[next];
+    // "seventy two" is one number; "seventy days" is not.
+    if (unit !== undefined && unit >= 1 && unit <= 9) {
+      return { value: tens + unit, next: idx + 2 };
+    }
+    return { value: tens, next: idx + 1 };
+  }
+  if (UNITS[t] !== undefined) {
+    return { value: UNITS[t]!, next: idx + 1 };
+  }
+  return null;
 }
 
 /**
@@ -96,39 +122,52 @@ function tokenize(text: string): string[] {
  *
  * Digits and number words normalise to the same value, so "30 days" and "thirty
  * days" agree rather than reading as a swap. Adjacent tens-then-unit pairs fold
- * ("seventy two" → 72), thousands commas collapse ("1,000" → 1000), and scale
- * multipliers fold ("one hundred" → 100, "two thousand" → 2000).
+ * ("seventy two" → 72), decimals and thousands commas stay intact ("1.5 thousand"
+ * → 1500, "1,000" → 1000), and descending scale compounds fold ("two million
+ * three hundred" → 2000300).
  */
 export function readNumbers(text: string): Set<number> {
   const tokens = tokenize(text);
   const out = new Set<number>();
   for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i]!;
-    let base: number | undefined;
-    if (/^\d+$/.test(t)) {
-      base = Number(t);
-    } else if (TENS[t] !== undefined) {
-      const tens = TENS[t]!;
-      const next = tokens[i + 1];
-      const unit = next === undefined ? undefined : UNITS[next];
-      // "seventy two" is one number; "seventy days" is not.
-      if (unit !== undefined && unit >= 1 && unit <= 9) {
-        base = tens + unit;
-        i++;
-      } else {
-        base = tens;
-      }
-    } else if (UNITS[t] !== undefined) {
-      base = UNITS[t]!;
+    const first = readAtom(tokens, i);
+    if (!first) continue;
+    let val = first.value;
+    let pos = first.next;
+    let lastScale = Number.POSITIVE_INFINITY;
+    let hadScale = false;
+    while (pos < tokens.length && SCALES[tokens[pos]!] !== undefined) {
+      const s = SCALES[tokens[pos]!]!;
+      val *= s;
+      lastScale = s;
+      hadScale = true;
+      pos++;
     }
-    if (base !== undefined) {
-      // Fold scale multipliers ("one hundred" -> 100, "two thousand" -> 2000).
-      while (i + 1 < tokens.length && SCALES[tokens[i + 1]!] !== undefined) {
-        base *= SCALES[tokens[i + 1]!]!;
-        i++;
+    if (hadScale) {
+      while (pos < tokens.length) {
+        const startPos = tokens[pos] === "and" ? pos + 1 : pos;
+        const sub = readAtom(tokens, startPos);
+        if (!sub) break;
+        let subVal = sub.value;
+        let subPos = sub.next;
+        let subScale = 1;
+        while (subPos < tokens.length && SCALES[tokens[subPos]!] !== undefined) {
+          const s = SCALES[tokens[subPos]!]!;
+          subVal *= s;
+          subScale = s;
+          subPos++;
+        }
+        if (subVal < lastScale) {
+          val += subVal;
+          lastScale = subScale;
+          pos = subPos;
+        } else {
+          break;
+        }
       }
-      out.add(base);
     }
+    out.add(val);
+    i = pos - 1;
   }
   return out;
 }

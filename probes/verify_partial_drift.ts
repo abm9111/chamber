@@ -147,7 +147,7 @@ console.log("\ndrift report entry:", JSON.stringify(entry, null, 2));
       ? `\n>>> BROKEN CONTRACT\n${failures.map((f) => `    - ${f}`).join("\n")}`
       : "\n>>> partial evidence loss exits 1 and names the drifted pins",
   );
-  process.exit(failures.length > 0 ? 1 : 0);
+  process.exitCode = failures.length > 0 ? 1 : 0;
 } finally {
   rmSync(TMP_DIR, { recursive: true, force: true });
 }

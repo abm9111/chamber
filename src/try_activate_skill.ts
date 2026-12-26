@@ -180,12 +180,42 @@ export function tryActivateSkill(
       };
     }
 
-    // 1b. Credential pattern scan on skill body (fail closed)
-    const skillRow = db
-      .prepare(
-        `SELECT id, body, content_hash AS contentHash FROM skill_registry WHERE id = ? OR name = ? LIMIT 1`,
-      )
-      .get(skillId, skillId) as { id: string; body: string; contentHash: string } | undefined;
+    // 1b. Look up skill deterministically (exact id first, then name) and scan body for secrets.
+    const skillRow =
+      (db
+        .prepare(
+          `SELECT id, body, content_hash AS contentHash FROM skill_registry WHERE id = ? LIMIT 1`,
+        )
+        .get(skillId) as { id: string; body: string; contentHash: string } | undefined) ??
+      (db
+        .prepare(
+          `SELECT id, body, content_hash AS contentHash FROM skill_registry WHERE name = ? LIMIT 1`,
+        )
+        .get(skillId) as { id: string; body: string; contentHash: string } | undefined);
+    // Fail fast before opening holds or running faculty if the skill exists in
+    // neither skill_registry nor skill_snapshot (unknown/unregistered skill).
+    if (!skillRow) {
+      const hasSnapshot = db
+        .prepare(`SELECT 1 FROM skill_snapshot WHERE name = ? LIMIT 1`)
+        .get(skillId);
+      if (!hasSnapshot) {
+        db.exec("ROLLBACK");
+        emitRefusal(db, {
+          turnId,
+          gate: "activate",
+          action: "blocked",
+          subjectKind: "skill",
+          subjectId: skillId,
+          detail: { reason: "skill_not_registered" },
+        });
+        return {
+          ok: false,
+          status: "REFUSED",
+          holdIds: [],
+          reason: `skill not found in skill_registry: ${skillId}`,
+        };
+      }
+    }
     if (skillRow?.body) {
       const secretRefuse = skillSecretScanRefuse(skillRow.body);
       if (secretRefuse) {

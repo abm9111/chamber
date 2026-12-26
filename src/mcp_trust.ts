@@ -72,13 +72,8 @@ export function pinToolsList(
 ): { listHash: string; count: number } {
   const listHash = hashToolsList(tools);
   const now = new Date().toISOString();
-  let ownTx = false;
-  try {
-    db.exec("BEGIN IMMEDIATE");
-    ownTx = true;
-  } catch {
-    /* inside caller transaction */
-  }
+  const ownTx = !db.isTransaction;
+  if (ownTx) db.exec("BEGIN IMMEDIATE");
   try {
     db.prepare(
       `INSERT INTO mcp_schema_pin (endpoint, list_hash, tool_count, pinned_at, tools_json)

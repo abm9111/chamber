@@ -1197,6 +1197,17 @@ function waitForCallback(
           res.end("not found");
           return;
         }
+        const st = u.searchParams.get("state") ?? "";
+        const stBuf = Buffer.from(st, "utf8");
+        const expBuf = Buffer.from(expectedState, "utf8");
+        const stateMatch =
+          stBuf.length === expBuf.length && timingSafeEqual(stBuf, expBuf);
+        if (!stateMatch) {
+          // Reject stray/spoofed callback (even with ?error=) without aborting the legitimate login.
+          res.writeHead(400);
+          res.end("state mismatch");
+          return;
+        }
         const err = u.searchParams.get("error");
         if (err) {
           res.writeHead(400, { "Content-Type": "text/plain" });
@@ -1204,17 +1215,6 @@ function waitForCallback(
           clearTimeout(timer);
           server.close();
           reject(new Error(`OAuth error: ${err}`));
-          return;
-        }
-        const st = u.searchParams.get("state") ?? "";
-        const stBuf = Buffer.from(st, "utf8");
-        const expBuf = Buffer.from(expectedState, "utf8");
-        const stateMatch =
-          stBuf.length === expBuf.length && timingSafeEqual(stBuf, expBuf);
-        if (!stateMatch) {
-          // Reject stray/spoofed callback without aborting the legitimate login.
-          res.writeHead(400);
-          res.end("state mismatch");
           return;
         }
         const code = u.searchParams.get("code");

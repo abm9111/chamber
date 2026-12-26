@@ -100,8 +100,19 @@ export function runDueCronJobs(
   const results: { id: string; status: string }[] = [];
   for (const job of due) {
     // Atomically advance next_run_at before invoking handler so concurrent
-    // cron runners cannot execute the same due job twice.
-    const next = computeNextRun(job.schedule, now).toISOString();
+    // cron runners cannot execute the same due job twice. A bad legacy schedule
+    // fails only that job instead of starving subsequent due jobs.
+    let next: string;
+    try {
+      next = computeNextRun(job.schedule, now).toISOString();
+    } catch (e) {
+      const errStatus = `error: ${String(e).slice(0, 120)}`;
+      db.prepare(
+        `UPDATE cron_job SET enabled = 0, last_status = ? WHERE id = ?`,
+      ).run(errStatus.slice(0, 200), job.id);
+      results.push({ id: job.id, status: errStatus });
+      continue;
+    }
     const claim = db
       .prepare(
         `UPDATE cron_job

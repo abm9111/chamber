@@ -257,13 +257,8 @@ export function evaluateWorkflows(
 
   if (matched.outcome === "auto_reject") {
     const note = matched.reject_reason ?? "workflow auto_reject";
-    let ownTx = false;
-    try {
-      db.exec("BEGIN IMMEDIATE");
-      ownTx = true;
-    } catch {
-      /* inside caller transaction */
-    }
+    const ownTx = !db.isTransaction;
+    if (ownTx) db.exec("BEGIN IMMEDIATE");
     try {
       const decided = decideWrite(db, pendingWriteId, "rejected", "auto_policy", note);
       if (!decided.ok) {
@@ -341,13 +336,8 @@ export function evaluateWorkflows(
       };
     }
 
-    let ownTx = false;
-    try {
-      db.exec("BEGIN IMMEDIATE");
-      ownTx = true;
-    } catch {
-      /* inside caller transaction */
-    }
+    const ownTx = !db.isTransaction;
+    if (ownTx) db.exec("BEGIN IMMEDIATE");
     try {
       if (matched.max_auto_per_hour != null) {
         const used = autoApproveCountLastHour(db, matched.id);

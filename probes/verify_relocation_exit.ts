@@ -118,8 +118,7 @@ try {
     requireVerifiedSupport: true,
   });
   if (!committed.ok) {
-    console.error("probe setup failed: commit refused", JSON.stringify(committed));
-    process.exit(1);
+    throw new Error(`probe setup failed: commit refused ${JSON.stringify(committed)}`);
   }
   // A section is inserted at the top; the pinned passage shifts down intact.
   put(db, "board.md#p0", "Board › New", "a section inserted above everything");
@@ -145,8 +144,7 @@ const a = runVerify(pathA);
       requireVerifiedSupport: true,
     });
     if (!r.ok) {
-      console.error("probe setup failed: commit refused", JSON.stringify(r));
-      process.exit(1);
+      throw new Error(`probe setup failed: commit refused ${JSON.stringify(r)}`);
     }
   }
   put(db, "board.md#p0", "Board › New", "a section inserted above everything");
@@ -198,7 +196,7 @@ console.log(
     ? `\n>>> BROKEN CONTRACT\n${failures.map((f) => `    - ${f}`).join("\n")}`
     : "\n>>> relocation exit contract holds: moves do not fail the run, real drift still does",
 );
-process.exit(failures.length > 0 ? 1 : 0);
+process.exitCode = failures.length > 0 ? 1 : 0;
 } finally {
   rmSync(dirA, { recursive: true, force: true });
   rmSync(dirB, { recursive: true, force: true });

@@ -126,14 +126,100 @@ export function activateSkillRegistry(
   return Number(r.changes ?? 0) > 0;
 }
 
-/** Reject regex patterns prone to catastrophic backtracking (nested quantifiers / backrefs). */
+/**
+ * Reject regex patterns prone to catastrophic backtracking (nested quantifiers,
+ * quantified alternations, stacked quantifiers, or backreferences) while
+ * permitting ordinary lazy quantifiers like `.*?` and `.+?`.
+ */
 function isSafeTriggerRegex(pattern: string): boolean {
   if (pattern.length > 200) return false;
   if (/\\[1-9]/.test(pattern)) return false;
-  if (/([+*?]\s*[+*?])/.test(pattern)) return false;
-  // Nested quantifier over a quantified group, e.g. `(a+)+`, `(a*)*`, `(\w+){2,}`
-  if (/\([^)]*[+*][^)]*\)\s*[+*?{]/.test(pattern)) return false;
-  return true;
+
+  // Track open groups: whether each group contains any quantifier or alternation.
+  const groupStack: { hasQuant: boolean; hasAlt: boolean }[] = [];
+  let inClass = false;
+  let lastWasQuant = false;
+  let lastWasLazy = false;
+  let lastClosedGroup: { hasQuant: boolean; hasAlt: boolean } | null = null;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i++;
+      lastWasQuant = false;
+      lastWasLazy = false;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      lastWasQuant = false;
+      lastWasLazy = false;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (ch === "(") {
+      groupStack.push({ hasQuant: false, hasAlt: false });
+      lastWasQuant = false;
+      lastWasLazy = false;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (ch === ")") {
+      const closed = groupStack.pop();
+      if (!closed) return false;
+      const parent = groupStack[groupStack.length - 1];
+      if (parent) {
+        if (closed.hasQuant) parent.hasQuant = true;
+        if (closed.hasAlt) parent.hasAlt = true;
+      }
+      lastClosedGroup = closed;
+      lastWasQuant = false;
+      lastWasLazy = false;
+      continue;
+    }
+    if (ch === "|") {
+      const cur = groupStack[groupStack.length - 1];
+      if (cur) cur.hasAlt = true;
+      lastWasQuant = false;
+      lastWasLazy = false;
+      lastClosedGroup = null;
+      continue;
+    }
+    const isBraceQuant = ch === "{" && /^\{\d+(?:,\d*)?\}/.test(pattern.slice(i));
+    if (ch === "*" || ch === "+" || ch === "?" || isBraceQuant) {
+      if (ch === "?" && lastWasQuant && !lastWasLazy) {
+        // Single lazy modifier (`*?`, `+?`, `??`, `{m,n}?`) is safe.
+        lastWasLazy = true;
+        continue;
+      }
+      if (lastWasQuant) return false; // Stacked quantifiers (`++`, `*+`, `???`, etc.)
+      if (lastClosedGroup && (lastClosedGroup.hasQuant || lastClosedGroup.hasAlt)) {
+        // Quantified group containing a quantifier or alternation (e.g. `((a)+)+`, `(a|a)+`, `(a{2,})+`).
+        if (ch !== "?") return false;
+      }
+      if (ch !== "?") {
+        for (const g of groupStack) g.hasQuant = true;
+      }
+      if (isBraceQuant) {
+        const end = pattern.indexOf("}", i);
+        if (end < 0) return false;
+        i = end;
+      }
+      lastWasQuant = true;
+      lastWasLazy = false;
+      lastClosedGroup = null;
+      continue;
+    }
+    lastWasQuant = false;
+    lastWasLazy = false;
+    lastClosedGroup = null;
+  }
+  return !inClass && groupStack.length === 0;
 }
 
 export function matchSkills(db: DatabaseSync, utterance: string): SkillRecord[] {

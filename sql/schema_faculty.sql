@@ -2,27 +2,6 @@
 -- Five faculties aligned to Chamber's philosophical spine.
 -- Cosplay forbidden: votes are Postgres-style rows with real refuse power.
 
-CREATE TABLE IF NOT EXISTS faculty_vote (
-  id                TEXT PRIMARY KEY,
-  deliberation_id   TEXT NOT NULL,
-  faculty           TEXT NOT NULL
-                    CHECK (faculty IN (
-                      'mind_consciousness',
-                      'epistemology',
-                      'applied_ethics',
-                      'language_logic',
-                      'philosophy_of_tech'
-                    )),
-  vote              TEXT NOT NULL
-                    CHECK (vote IN ('approve','reject','abstain','defer')),
-  rationale         TEXT,
-  model_family      TEXT,                    -- null = rule/heuristic vote
-  created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  UNIQUE (deliberation_id, faculty)
-);
-
-CREATE INDEX IF NOT EXISTS idx_faculty_delib ON faculty_vote(deliberation_id);
-
 CREATE TABLE IF NOT EXISTS deliberation (
   id                TEXT PRIMARY KEY,
   subject_kind      TEXT NOT NULL
@@ -41,6 +20,27 @@ CREATE TABLE IF NOT EXISTS deliberation (
 );
 
 CREATE INDEX IF NOT EXISTS idx_delib_open ON deliberation(status) WHERE status = 'open';
+
+CREATE TABLE IF NOT EXISTS faculty_vote (
+  id                TEXT PRIMARY KEY,
+  deliberation_id   TEXT NOT NULL REFERENCES deliberation(id) ON DELETE CASCADE,
+  faculty           TEXT NOT NULL
+                    CHECK (faculty IN (
+                      'mind_consciousness',
+                      'epistemology',
+                      'applied_ethics',
+                      'language_logic',
+                      'philosophy_of_tech'
+                    )),
+  vote              TEXT NOT NULL
+                    CHECK (vote IN ('approve','reject','abstain','defer')),
+  rationale         TEXT,
+  model_family      TEXT,                    -- null = rule/heuristic vote
+  created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  UNIQUE (deliberation_id, faculty)
+);
+
+CREATE INDEX IF NOT EXISTS idx_faculty_delib ON faculty_vote(deliberation_id);
 
 -- Shared durable workspace with simple lock (not CRDT)
 CREATE TABLE IF NOT EXISTS workspace_object (

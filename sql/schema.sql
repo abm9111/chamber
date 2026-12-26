@@ -180,10 +180,11 @@ CREATE TABLE IF NOT EXISTS re_evaluation_ticket (
   resolved_by       TEXT
                     CHECK (resolved_by IS NULL OR resolved_by IN (
                       'agent','epistemology','human'
-                    )),
-  UNIQUE (belief_id, cause, status) -- app soft-enforces one open per cause
+                    ))
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ticket_one_open
+  ON re_evaluation_ticket(belief_id, cause) WHERE status = 'open';
 CREATE INDEX IF NOT EXISTS idx_ticket_open
   ON re_evaluation_ticket(status) WHERE status = 'open';
 

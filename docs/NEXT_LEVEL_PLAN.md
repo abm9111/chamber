@@ -1,5 +1,11 @@
 # Chamber — from governance kernel to governed agent
 
+> **Historical design record (2026-08-02).** Most of what this document planned
+> has since shipped or evolved; see [`PLAN.md`](../PLAN.md) for current
+> execution state. The early script names referenced below (`npm run check`,
+> `npm run check:sandbox`) were superseded by `npm run typecheck`, `npm run
+> lint`, `npm test`, `npm run probes`, and `npm run probes:isolation`.
+
 ## Context
 
 Chamber is ~16k LOC of dependency-free TypeScript on `node:sqlite`. Its governance substrate is genuinely strong: citation debt, faculty parliament, skill holds with shadow/teeth modes, capability manifests, hash-chained audit + incremental MMR, approvals with idempotency and conflict handling, and scopes with a strict-wins **global posture floor** (`effectivePolicy`, `src/scope.ts:76` — note: parent-chain inheritance is declared in the schema but `parent_id` is never walked; see Deferrals). 99/99 tests pass.

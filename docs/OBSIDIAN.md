@@ -162,8 +162,9 @@ commits.
 
 ## Install
 
-Not yet in Obsidian's community plugin registry as of this writing — a
-submission is prepared; the [plugin repo](https://github.com/abm9111/chamber-obsidian)
-has current status. Until then: [BRAT](https://github.com/TfTHacker/obsidian42-brat)
-→ "Add Beta Plugin" → `abm9111/chamber-obsidian` → Add Plugin → enable
+Available in Obsidian's Community plugins directory: **Settings → Community
+plugins → Browse → search "Chamber Drift" → Install → Enable**
+([community.obsidian.md/plugins/chamber-drift](https://community.obsidian.md/plugins/chamber-drift)).
+For pre-release GitHub builds via [BRAT](https://github.com/TfTHacker/obsidian42-brat):
+"Add Beta Plugin" → `abm9111/chamber-obsidian` → Add Plugin → enable
 **Chamber Drift** under Community plugins.

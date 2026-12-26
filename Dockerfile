@@ -7,7 +7,7 @@
 #
 # Node 26 satisfies the 23.6+ floor (built-in TypeScript type stripping).
 # There are zero runtime dependencies, so there is no npm install step.
-FROM node:26-slim
+FROM node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 
 # The base's own packages carry security fixes the published tag predates, so
 # upgrade them here rather than waiting for a new tag. This is the same step

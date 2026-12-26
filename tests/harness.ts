@@ -23922,6 +23922,66 @@ test("pins", "a cleanup failure becomes the cause when the body error has none",
   assert(caught instanceof Error && caught.cause === cleanup, String(caught));
 });
 
+test("gates", "SQL schema enforces partial open ticket uniqueness, vector blob byte length, and faculty_vote FK", () => {
+  const db = freshDb();
+  const belief = commitBelief(db, {
+    text: "Schema hygiene belief for ticket and FK checks",
+    type: "observation",
+    path: "fast",
+    sources: [],
+    stakes: "routine",
+    authorFamily: "claude",
+  });
+  assert(belief.ok && belief.beliefId !== undefined, "expected observation commit to succeed");
+  const bid = belief.beliefId!;
+
+  // Multiple closed re_evaluation_ticket rows for the same (belief_id, cause) must succeed,
+  // while a second open ticket for the same (belief_id, cause) must be rejected.
+  db.prepare(
+    `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES (?, ?, 'half_life', 'renewed')`,
+  ).run("tkt_closed_1", bid);
+  db.prepare(
+    `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES (?, ?, 'half_life', 'renewed')`,
+  ).run("tkt_closed_2", bid);
+  db.prepare(
+    `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES (?, ?, 'half_life', 'open')`,
+  ).run("tkt_open_1", bid);
+  let dupOpenFailed = false;
+  try {
+    db.prepare(
+      `INSERT INTO re_evaluation_ticket (id, belief_id, cause, status) VALUES (?, ?, 'half_life', 'open')`,
+    ).run("tkt_open_2", bid);
+  } catch {
+    dupOpenFailed = true;
+  }
+  assert(dupOpenFailed, "expected second open re_evaluation_ticket for same (belief_id, cause) to fail");
+
+  // vector_embedding must reject a vector_blob whose byte length != dims * 4.
+  db.prepare(
+    `INSERT INTO vector_document (id, source_kind, body, snapshot_hash) VALUES ('vdoc_chk', 'note', 'body', 'h1')`,
+  ).run();
+  let badBlobFailed = false;
+  try {
+    db.prepare(
+      `INSERT INTO vector_embedding (document_id, model, dims, vector_blob) VALUES ('vdoc_chk', 'local-hash-v1', 4, ?)`,
+    ).run(new Uint8Array(12));
+  } catch {
+    badBlobFailed = true;
+  }
+  assert(badBlobFailed, "expected vector_embedding CHECK constraint to reject wrong blob byte length");
+
+  // faculty_vote must enforce foreign key onto deliberation(id).
+  let badFkFailed = false;
+  try {
+    db.prepare(
+      `INSERT INTO faculty_vote (id, deliberation_id, faculty, vote) VALUES ('fv_orphan', 'delib_missing', 'epistemology', 'approve')`,
+    ).run();
+  } catch {
+    badFkFailed = true;
+  }
+  assert(badFkFailed, "expected faculty_vote FK to reject missing deliberation_id");
+});
+
 
 reportingStarted = true;
 

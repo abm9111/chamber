@@ -45,14 +45,26 @@ export class TurnPool {
   private readonly inFlight = new Map<number, InFlight>();
   private readonly entry: URL;
   private readonly dbPath: string;
+  private readonly maxQueue: number;
 
   /** `entry` is the worker module; `dbPath` is handed to it as `workerData.dbPath`. */
-  constructor(entry: URL, dbPath: string) {
+  constructor(entry: URL, dbPath: string, maxQueue?: number) {
     this.entry = entry;
     this.dbPath = dbPath;
+    const raw = maxQueue ?? Number(process.env.CHAMBER_TURN_MAX_QUEUE ?? 64);
+    this.maxQueue = Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 64;
   }
 
   run(message: string): Promise<Record<string, unknown>> {
+    if (this.inFlight.size >= this.maxQueue) {
+      return Promise.reject(
+        new TurnWorkerError(
+          [`turn queue full (${this.maxQueue} in flight)`],
+          "",
+          true,
+        ),
+      );
+    }
     const worker = this.worker ?? this.start();
     const id = this.nextId++;
     return new Promise((resolve, reject) => {

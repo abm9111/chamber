@@ -712,6 +712,7 @@ export function findGonePinnedFiles(
     .all() as { ref: string | null; meta: string | null }[];
 
   const byFile = new Map<string, number>();
+  const rootOf = new Map<string, string>();
   for (const r of rows) {
     if (!r.ref || !r.meta) continue;
     let root: unknown;
@@ -723,10 +724,26 @@ export function findGonePinnedFiles(
     if (typeof root !== "string" || root === "") continue;
     const file = join(root, passagePathOf(r.ref));
     byFile.set(file, (byFile.get(file) ?? 0) + 1);
+    rootOf.set(file, root);
+  }
+
+  // Same root-reachability guard as findGoneDocuments: an unmounted volume or
+  // missing root is unreachable, not "every pinned file was deleted".
+  const rootUsable = new Map<string, boolean>();
+  for (const root of new Set(rootOf.values())) {
+    let ok: boolean;
+    try {
+      ok = statSync(root).isDirectory();
+    } catch {
+      ok = false;
+    }
+    rootUsable.set(root, ok);
   }
 
   const gone: { file: string; passages: number }[] = [];
   for (const [file, passages] of byFile) {
+    const root = rootOf.get(file)!;
+    if (!rootUsable.get(root)) continue;
     if (!existsSync(file)) gone.push({ file, passages });
   }
   return gone.sort((a, b) => b.passages - a.passages);

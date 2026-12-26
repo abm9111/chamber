@@ -10,7 +10,7 @@
  * Tokens stored in mcp_oauth_token. Never write secrets to audit detail.
  */
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { spawnSync } from "node:child_process";
 import type { DatabaseSync } from "node:sqlite";
@@ -200,8 +200,14 @@ export function fetchProtectedResourceMetadata(
   if (!servers.length) {
     throw new Error("PRM missing authorization_servers");
   }
+  const expectedResource = normalizeResourceUrl(resourceUrl);
+  if (raw.resource !== undefined && normalizeResourceUrl(String(raw.resource)) !== expectedResource) {
+    throw new Error(
+      `PRM resource mismatch: expected ${expectedResource}, got ${String(raw.resource)}`,
+    );
+  }
   return {
-    resource: String(raw.resource ?? normalizeResourceUrl(resourceUrl)),
+    resource: expectedResource,
     authorization_servers: servers,
     scopes_supported: raw.scopes_supported as string[] | undefined,
     bearer_methods_supported: raw.bearer_methods_supported as string[] | undefined,
@@ -214,10 +220,11 @@ export function fetchAuthorizationServerMetadata(
   issuer: string,
 ): AuthorizationServerMetadata {
   requireHttps(issuer, "authorization server");
-  const key = `as:${issuer.replace(/\/+$/, "")}`;
+  const normIssuer = issuer.replace(/\/+$/, "");
+  const key = `as:${normIssuer}`;
   const cached = cacheGet(db, key);
   const raw = cached ?? (() => {
-    const base = issuer.replace(/\/+$/, "");
+    const base = normIssuer;
     const urls = [
       `${base}/.well-known/oauth-authorization-server`,
       `${base}/.well-known/openid-configuration`,
@@ -235,6 +242,15 @@ export function fetchAuthorizationServerMetadata(
     throw new Error(lastErr);
   })();
 
+  if (raw.issuer !== undefined && String(raw.issuer).replace(/\/+$/, "") !== normIssuer) {
+    throw new Error(
+      `AS metadata issuer mismatch: expected ${normIssuer}, got ${String(raw.issuer)}`,
+    );
+  }
+  const methods = raw.code_challenge_methods_supported as string[] | undefined;
+  if (Array.isArray(methods) && !methods.includes("S256")) {
+    throw new Error("AS metadata does not advertise PKCE S256 support");
+  }
   const authorization_endpoint = String(raw.authorization_endpoint ?? "");
   const token_endpoint = String(raw.token_endpoint ?? "");
   if (!authorization_endpoint || !token_endpoint) {
@@ -247,8 +263,7 @@ export function fetchAuthorizationServerMetadata(
     registration_endpoint: raw.registration_endpoint
       ? String(raw.registration_endpoint)
       : undefined,
-    code_challenge_methods_supported:
-      raw.code_challenge_methods_supported as string[] | undefined,
+    code_challenge_methods_supported: methods,
     raw,
   };
 }
@@ -462,7 +477,12 @@ function persistToken(
        issuer = excluded.issuer,
        client_id = excluded.client_id,
        access_token = excluded.access_token,
-       refresh_token = COALESCE(excluded.refresh_token, mcp_oauth_token.refresh_token),
+       refresh_token = CASE
+         WHEN mcp_oauth_token.issuer = excluded.issuer
+          AND mcp_oauth_token.client_id = excluded.client_id
+         THEN COALESCE(excluded.refresh_token, mcp_oauth_token.refresh_token)
+         ELSE excluded.refresh_token
+       END,
        scopes = excluded.scopes,
        token_type = excluded.token_type,
        expires_at = excluded.expires_at,
@@ -1186,22 +1206,21 @@ function waitForCallback(
           reject(new Error(`OAuth error: ${err}`));
           return;
         }
-        const st = u.searchParams.get("state");
-        if (st !== expectedState) {
+        const st = u.searchParams.get("state") ?? "";
+        const stBuf = Buffer.from(st, "utf8");
+        const expBuf = Buffer.from(expectedState, "utf8");
+        const stateMatch =
+          stBuf.length === expBuf.length && timingSafeEqual(stBuf, expBuf);
+        if (!stateMatch) {
+          // Reject stray/spoofed callback without aborting the legitimate login.
           res.writeHead(400);
           res.end("state mismatch");
-          clearTimeout(timer);
-          server.close();
-          reject(new Error("OAuth state mismatch"));
           return;
         }
         const code = u.searchParams.get("code");
         if (!code) {
           res.writeHead(400);
           res.end("missing code");
-          clearTimeout(timer);
-          server.close();
-          reject(new Error("OAuth missing code"));
           return;
         }
         const iss = u.searchParams.get("iss") ?? undefined;
@@ -1219,6 +1238,10 @@ function waitForCallback(
       }
     });
 
+    server.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
     server.listen(port, "127.0.0.1");
   });
 }

@@ -74,10 +74,19 @@ const NEGATORS = new Set([
  * it into "isn" and "t" would silently drop every contracted negation, which is
  * most of them in ordinary prose.
  */
+const SCALES: Readonly<Record<string, number>> = {
+  hundred: 100,
+  thousand: 1_000,
+  million: 1_000_000,
+  billion: 1_000_000_000,
+};
+
 function tokenize(text: string): string[] {
   return text
     .toLowerCase()
     .replace(/[‘’]/g, "'")
+    // Collapse thousands separators (1,000 -> 1000) before splitting on non-alnum.
+    .replace(/(\d),(?=\d{3}(?!\d))/g, "$1")
     .split(/[^a-z0-9']+/)
     .filter(Boolean);
 }
@@ -87,37 +96,39 @@ function tokenize(text: string): string[] {
  *
  * Digits and number words normalise to the same value, so "30 days" and "thirty
  * days" agree rather than reading as a swap. Adjacent tens-then-unit pairs fold
- * ("seventy two" → 72), which covers the hyphenated compounds a policy note
- * actually contains.
- *
- * It does not parse "a hundred and five", decimals, or ordinals. Those return
- * their parts or nothing, and the only consequence is that this check declines
- * to fire — which leaves the gate exactly where it was.
+ * ("seventy two" → 72), thousands commas collapse ("1,000" → 1000), and scale
+ * multipliers fold ("one hundred" → 100, "two thousand" → 2000).
  */
 export function readNumbers(text: string): Set<number> {
   const tokens = tokenize(text);
   const out = new Set<number>();
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
+    let base: number | undefined;
     if (/^\d+$/.test(t)) {
-      out.add(Number(t));
-      continue;
-    }
-    const tens = TENS[t];
-    if (tens !== undefined) {
+      base = Number(t);
+    } else if (TENS[t] !== undefined) {
+      const tens = TENS[t]!;
       const next = tokens[i + 1];
       const unit = next === undefined ? undefined : UNITS[next];
       // "seventy two" is one number; "seventy days" is not.
       if (unit !== undefined && unit >= 1 && unit <= 9) {
-        out.add(tens + unit);
+        base = tens + unit;
         i++;
       } else {
-        out.add(tens);
+        base = tens;
       }
-      continue;
+    } else if (UNITS[t] !== undefined) {
+      base = UNITS[t]!;
     }
-    const unit = UNITS[t];
-    if (unit !== undefined) out.add(unit);
+    if (base !== undefined) {
+      // Fold scale multipliers ("one hundred" -> 100, "two thousand" -> 2000).
+      while (i + 1 < tokens.length && SCALES[tokens[i + 1]!] !== undefined) {
+        base *= SCALES[tokens[i + 1]!]!;
+        i++;
+      }
+      out.add(base);
+    }
   }
   return out;
 }

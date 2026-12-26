@@ -67,7 +67,20 @@ function readEntries(path: string): {
   for (const [i, line] of lines.entries()) {
     if (line.trim().length === 0) continue;
     try {
-      entries.push(JSON.parse(line) as AnchorEntry);
+      const parsed: unknown = JSON.parse(line);
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed) ||
+        typeof (parsed as Record<string, unknown>).seq !== "number" ||
+        typeof (parsed as Record<string, unknown>).anchorHash !== "string" ||
+        typeof (parsed as Record<string, unknown>).receipt !== "object" ||
+        (parsed as Record<string, unknown>).receipt === null
+      ) {
+        malformed.push(i + 1);
+      } else {
+        entries.push(parsed as AnchorEntry);
+      }
     } catch {
       malformed.push(i + 1);
     }
@@ -101,21 +114,19 @@ export function appendAnchor(
     prevAnchorHash: prev?.anchorHash ?? null,
   };
   const entry: AnchorEntry = { ...body, anchorHash: anchorHashOf(body) };
-  mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, JSON.stringify(entry) + "\n", "utf8");
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  appendFileSync(path, JSON.stringify(entry) + "\n", { encoding: "utf8", mode: 0o600 });
   return entry;
 }
 
-/**
- * Recompute every entry's hash and check that each names the one before it.
- * Catches an edit anywhere in the log, and any reordering.
- */
-export function verifyAnchorLog(path: string): {
+function verifyAnchorEntries(
+  entries: AnchorEntry[],
+  malformed: number[],
+): {
   ok: boolean;
   entries: number;
   reason?: string;
 } {
-  const { entries, malformed } = readEntries(path);
   if (malformed.length > 0) {
     return {
       ok: false,
@@ -143,6 +154,19 @@ export function verifyAnchorLog(path: string): {
     prevHash = anchorHash;
   }
   return { ok: true, entries: entries.length };
+}
+
+/**
+ * Recompute every entry's hash and check that each names the one before it.
+ * Catches an edit anywhere in the log, and any reordering.
+ */
+export function verifyAnchorLog(path: string): {
+  ok: boolean;
+  entries: number;
+  reason?: string;
+} {
+  const { entries, malformed } = readEntries(path);
+  return verifyAnchorEntries(entries, malformed);
 }
 
 /** The most recent anchor, or null when nothing has been anchored yet. */
@@ -218,11 +242,11 @@ export function verifyAgainstAnchors(
   current: CheckpointReceipt,
   db?: DatabaseSync,
 ): { ok: boolean; reason?: string; anchors: number; failedAt?: number } {
-  const log = verifyAnchorLog(path);
+  const { entries, malformed } = readEntries(path);
+  const log = verifyAnchorEntries(entries, malformed);
   if (!log.ok) {
     return { ok: false, reason: log.reason, anchors: log.entries };
   }
-  const { entries } = readEntries(path);
   for (const entry of entries) {
     // Both checks, per anchor. `compareCheckpoints` reads two receipts and
     // therefore cannot see a truncation that was followed by fresh writes — the

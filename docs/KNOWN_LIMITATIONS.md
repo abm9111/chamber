@@ -925,7 +925,7 @@ vector itself — `scripts/embed_minilm.py`, the ONNX file, the pooling — does
 reach those passages until that model string changes. Until then they keep the
 vectors the old code wrote.
 
-## The paraphrase gate softens when its embedder is unavailable — deliberately
+## 16. The paraphrase gate softens when its embedder is unavailable — deliberately
 
 The semantic half of the citation-debt gate needs a real embedder. When one is
 not available — no python3, no onnxruntime, or a model with no calibrated
@@ -952,7 +952,7 @@ refused; a reworded one may pass.
 proceeds. Making it refuse is a small change; living with a ledger that stops
 accepting assertions when python3 breaks is the part to weigh.
 
-## The paraphrase leg does not work well, and the measurement says so
+## 17. The paraphrase leg does not work well, and the measurement says so
 
 Calibrated 2026-08-09 against `fixtures/paraphrase_calibration.json` (25 labelled
 pairs) with `minilm-l6-v2-q`. Re-run it yourself: `npm run calibrate:paraphrase`.
@@ -1130,9 +1130,10 @@ the old behaviour back.
 
 Nothing scanned the image until 2026-09-13. `npm audit` and Dependabot read
 `package.json`, and runtime dependencies here are deliberately empty — so both
-reported a clean project while `node:24-bookworm-slim` carried **62 HIGH or
-CRITICAL CVEs**. A dependency gate that cannot see the operating system is not
-an image gate, and the absence of findings was the absence of a scanner.
+reported a clean project while the Debian slim Node base (then `node:24-bookworm-slim`,
+now `node:26-bookworm-slim`) carried **62 HIGH or CRITICAL CVEs**. A dependency gate
+that cannot see the operating system is not an image gate, and the absence of
+findings was the absence of a scanner.
 
 **Fixed, in part.** `deploy/Dockerfile` now applies the base's security
 updates and deletes npm, npx and corepack — never used at runtime, and the

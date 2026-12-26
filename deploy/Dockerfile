@@ -5,8 +5,11 @@ FROM node:26-bookworm-slim
 # Without this, trivy reports 6 HIGH vulnerabilities with fixes available
 # (libpcre2 twice, plus npm's bundled tar / brace-expansion / ip-address,
 # removed below) and the ci `image` job goes red. Measured 2026-09-13.
+# Intentionally tracks latest patched Bookworm security versions alongside apt upgrade.
+# hadolint ignore=DL3008
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \
+ && apt-get install -y --no-install-recommends curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # npm is never used at runtime: runtime dependencies are deliberately empty,
@@ -39,8 +42,8 @@ ENV CHAMBER_BIND=0.0.0.0
 ENV PORT=8787
 ENV CHAMBER_DB=/data/chamber.sqlite
 
-RUN mkdir -p /data && chown node:node /data
-USER node
+RUN mkdir -p /data && chown 1000:1000 /data
+USER 1000:1000
 
 EXPOSE 8787
 # The probe and the timings of the healthcheck in docker-compose.yml, for a run

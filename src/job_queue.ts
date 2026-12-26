@@ -31,46 +31,66 @@ export function enqueueJob(
   return id;
 }
 
+const DEFAULT_LEASE_TIMEOUT_MS = 10 * 60 * 1000;
+
 export function claimNextJob(
   db: DatabaseSync,
   workerId: string,
+  leaseTimeoutMs = DEFAULT_LEASE_TIMEOUT_MS,
 ): { id: string; kind: JobKind; payload: Record<string, unknown>; attempts: number } | null {
-  const now = new Date().toISOString();
-  const row = db
-    .prepare(
-      `SELECT id, kind, payload_json AS payloadJson, attempts, max_attempts AS maxAttempts
-       FROM job_queue
-       WHERE status = 'pending' AND run_after <= ?
-       ORDER BY run_after ASC
-       LIMIT 1`,
-    )
-    .get(now) as
-    | {
-        id: string;
-        kind: JobKind;
-        payloadJson: string;
-        attempts: number;
-        maxAttempts: number;
-      }
-    | undefined;
-  if (!row) return null;
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const staleBefore = new Date(nowMs - Math.max(1000, leaseTimeoutMs)).toISOString();
 
-  const r = db
-    .prepare(
-      `UPDATE job_queue
-       SET status = 'running', locked_by = ?, locked_at = ?, attempts = attempts + 1
-       WHERE id = ? AND status = 'pending'`,
-    )
-    .run(workerId, now, row.id);
-  if (Number(r.changes ?? 0) === 0) return null;
+  // Recover crashed workers' stale running leases so jobs never stay wedged forever.
+  db.prepare(
+    `UPDATE job_queue
+     SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+         last_error = COALESCE(last_error, 'stale lease recovered'),
+         finished_at = CASE WHEN attempts >= max_attempts THEN ? ELSE finished_at END,
+         locked_by = NULL,
+         locked_at = NULL
+     WHERE status = 'running' AND locked_at IS NOT NULL AND locked_at <= ?`,
+  ).run(now, staleBefore);
 
-  let payload: Record<string, unknown> = {};
-  try {
-    payload = JSON.parse(row.payloadJson) as Record<string, unknown>;
-  } catch {
-    /* empty */
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const row = db
+      .prepare(
+        `SELECT id, kind, payload_json AS payloadJson, attempts, max_attempts AS maxAttempts
+         FROM job_queue
+         WHERE status = 'pending' AND run_after <= ?
+         ORDER BY run_after ASC
+         LIMIT 1`,
+      )
+      .get(now) as
+      | {
+          id: string;
+          kind: JobKind;
+          payloadJson: string;
+          attempts: number;
+          maxAttempts: number;
+        }
+      | undefined;
+    if (!row) return null;
+
+    const r = db
+      .prepare(
+        `UPDATE job_queue
+         SET status = 'running', locked_by = ?, locked_at = ?, attempts = attempts + 1
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(workerId, now, row.id);
+    if (Number(r.changes ?? 0) === 0) continue;
+
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = JSON.parse(row.payloadJson) as Record<string, unknown>;
+    } catch {
+      /* empty */
+    }
+    return { id: row.id, kind: row.kind, payload, attempts: row.attempts + 1 };
   }
-  return { id: row.id, kind: row.kind, payload, attempts: row.attempts + 1 };
+  return null;
 }
 
 function finishJob(

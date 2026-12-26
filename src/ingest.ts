@@ -27,6 +27,7 @@ import {
   embedLocalBatch,
   MINILM_DIMS,
   MINILM_MODEL,
+  MinilmIntegrityError,
   minilmTruncationSeen,
   type EmbedResult,
   type MinilmTruncation,
@@ -324,11 +325,9 @@ function normalizeExclude(
     return { ok: false, error: `--exclude ${JSON.stringify(raw)} normalizes to nothing` };
   }
 
-  // Case-insensitive on purpose. On case-insensitive filesystems (APFS by
-  // default) `--exclude private` and a folder named `Private` are the same
-  // folder, and a case-sensitive compare let it through. On a case-sensitive
-  // filesystem this only ever over-excludes, which loses no privacy.
-  const pattern = segments.join("/").toLowerCase();
+  // Case-insensitive + Unicode NFC normalized on purpose so macOS NFD filenames
+  // and case-folded APFS paths match NFC exclude patterns consistently.
+  const pattern = segments.join("/").normalize("NFC").toLowerCase();
   return { ok: true, pattern, segmented: segments.length > 1 };
 }
 
@@ -345,7 +344,7 @@ function matchExclude(
   patterns: ExcludePattern[],
   relPath: string,
 ): ExcludePattern | undefined {
-  const low = relPath.toLowerCase();
+  const low = relPath.normalize("NFC").toLowerCase();
   const segs = low.split("/");
   for (const p of patterns) {
     if (p.segmented) {
@@ -475,7 +474,7 @@ function relPosix(root: string, full: string): string {
 function contained(root: string, candidate: string): boolean {
   if (candidate === root) return true;
   const rel = relative(root, candidate);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 /**
@@ -701,7 +700,7 @@ export function pathRefusal(
     };
   }
   const rel = relative(root, absPath);
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     return {
       path: relPosix(root, absPath),
       kind: "symlink_escape",
@@ -1164,6 +1163,7 @@ function ingestDirectoryBody(
         } catch {
           // The batch error is the one the report keeps.
         }
+        if (err instanceof MinilmIntegrityError) throw err;
         embeds = undefined;
         report.embedFallback ??= errText(err);
       }

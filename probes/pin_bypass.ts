@@ -91,13 +91,27 @@ console.log("open blocking debts on its claim:", ownDebts.n);
 console.log("support rows written from the fabricated pin:", support.n);
 console.log("belief row:", JSON.stringify(beliefs));
 
-// Bypassed = the claim got through without paying for it: it committed and
-// carries no blocking debt, or an unconfirmable pin was recorded as support.
-const bypassed =
-  (fabricated.ok === true && ownDebts.n === 0) || support.n > 0;
+// Assert control invariants before evaluating the bypass, so a broken
+// baseline gate cannot silently pass the probe.
+const failures: string[] = [];
+if (noSource.ok !== true) {
+  failures.push("control failed: no-source belief did not commit");
+}
+if (repeat.ok !== false) {
+  failures.push("control failed: repeat of no-source belief was NOT blocked by debt");
+}
+if (fabricated.ok === true && ownDebts.n === 0) {
+  failures.push("BYPASS CONFIRMED — fabricated pin committed clean with zero blocking debt");
+}
+if (support.n > 0) {
+  failures.push(`BYPASS CONFIRMED — fabricated pin wrote ${support.n} belief_source row(s)`);
+}
+if (fabricated.ok === false && beliefs.length > 0) {
+  failures.push("inconsistent state: fabricated commit returned ok=false but belief row exists");
+}
 console.log(
-  bypassed
-    ? "\n>>> BYPASS CONFIRMED — unverified pin satisfied the citation gate"
+  failures.length > 0
+    ? `\n>>> GATE BROKEN\n${failures.map((f) => `    - ${f}`).join("\n")}`
     : "\n>>> gate held — fabricated pin bought nothing: no support, blocking debt open",
 );
-process.exit(bypassed ? 1 : 0);
+process.exit(failures.length > 0 ? 1 : 0);

@@ -13,6 +13,7 @@
  * npm i discord.js
  */
 
+import { applyModelEnv, loadConfig } from "./config.ts";
 import {
   openDiscordDb,
   gatedDiscordTurn,
@@ -57,6 +58,7 @@ async function main(): Promise<void> {
     ActivityType,
   } = discord;
 
+  applyModelEnv(loadConfig());
   const db = openDiscordDb();
   registerDiscordPendingHook();
   if (discordTalkAllowlist().size === 0) {
@@ -218,114 +220,127 @@ async function main(): Promise<void> {
 
   // Slash + buttons
   client.on(Events.InteractionCreate, async (interaction) => {
-    if (interaction.isChatInputCommand() && interaction.commandName === "chamber") {
-      if (!canDiscordTalk(interaction.user.id)) {
-        await interaction.reply({
-          content: "You are not on `CHAMBER_DISCORD_ALLOWED_USERS`.",
-          flags: MessageFlags.Ephemeral,
-        });
-        return;
-      }
-      const raw = interaction.options.getString("command") ?? "help";
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      try {
-        const result = handleDiscordSlash(db, raw, {
-          userId: interaction.user.id,
-          channelId: interaction.channelId ?? "unknown",
-          isDm: !interaction.guild,
-        });
-        await interaction.editReply({
-          content: sanitizeDiscordOutbound(result.ephemeral),
-        });
-        if (
-          result.publicReply &&
-          interaction.channel &&
-          "send" in interaction.channel
-        ) {
-          for (const chunk of chunkDiscordMessage(result.publicReply)) {
-            await interaction.channel.send({
-              content: chunk,
-              allowedMentions: { parse: [] },
-            });
+    try {
+      if (interaction.isChatInputCommand() && interaction.commandName === "chamber") {
+        if (!canDiscordTalk(interaction.user.id)) {
+          await interaction.reply({
+            content: "You are not on `CHAMBER_DISCORD_ALLOWED_USERS`.",
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+        const raw = interaction.options.getString("command") ?? "help";
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        try {
+          const result = handleDiscordSlash(db, raw, {
+            userId: interaction.user.id,
+            channelId: interaction.channelId ?? "unknown",
+            isDm: !interaction.guild,
+          });
+          await interaction.editReply({
+            content: sanitizeDiscordOutbound(result.ephemeral),
+          });
+          if (
+            result.publicReply &&
+            interaction.channel &&
+            "send" in interaction.channel
+          ) {
+            for (const chunk of chunkDiscordMessage(result.publicReply)) {
+              await interaction.channel.send({
+                content: chunk,
+                allowedMentions: { parse: [] },
+              });
+            }
           }
+        } catch (e) {
+          await interaction
+            .editReply(
+              sanitizeDiscordOutbound(`error: ${String(e).slice(0, 200)}`),
+            )
+            .catch(() => {});
         }
-      } catch (e) {
-        await interaction.editReply(
-          sanitizeDiscordOutbound(`error: ${String(e).slice(0, 200)}`),
-        );
+        return;
       }
-      return;
-    }
 
-    if (interaction.isButton()) {
-      const id = interaction.customId;
-      const userId = interaction.user.id;
-      if (id.startsWith("chamber_approve:")) {
-        const writeId = id.slice("chamber_approve:".length);
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-        const r = discordApprove(db, writeId, userId);
-        await interaction.editReply(sanitizeDiscordOutbound(r.text));
-        if (r.ok && interaction.message) {
-          await interaction.message
-            .edit({
-              content: sanitizeDiscordOutbound(`✅ ${r.text} by <@${userId}>`),
-              components: [],
-            })
-            .catch(() => {});
+      if (interaction.isButton()) {
+        const id = interaction.customId;
+        const userId = interaction.user.id;
+        if (id.startsWith("chamber_approve:")) {
+          const writeId = id.slice("chamber_approve:".length);
+          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+          const r = discordApprove(db, writeId, userId);
+          await interaction.editReply(sanitizeDiscordOutbound(r.text));
+          if (r.ok && interaction.message) {
+            await interaction.message
+              .edit({
+                content: sanitizeDiscordOutbound(`✅ ${r.text} by <@${userId}>`),
+                components: [],
+              })
+              .catch(() => {});
+          }
+          return;
         }
-        return;
-      }
-      if (id.startsWith("chamber_reject:")) {
-        const writeId = id.slice("chamber_reject:".length);
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-        const r = discordReject(db, writeId, userId);
-        await interaction.editReply(sanitizeDiscordOutbound(r.text));
-        if (r.ok && interaction.message) {
-          await interaction.message
-            .edit({
-              content: sanitizeDiscordOutbound(`❌ ${r.text} by <@${userId}>`),
-              components: [],
-            })
-            .catch(() => {});
+        if (id.startsWith("chamber_reject:")) {
+          const writeId = id.slice("chamber_reject:".length);
+          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+          const r = discordReject(db, writeId, userId);
+          await interaction.editReply(sanitizeDiscordOutbound(r.text));
+          if (r.ok && interaction.message) {
+            await interaction.message
+              .edit({
+                content: sanitizeDiscordOutbound(`❌ ${r.text} by <@${userId}>`),
+                components: [],
+              })
+              .catch(() => {});
+          }
+          return;
         }
-        return;
       }
+    } catch (e) {
+      console.error("discord interaction error:", String(e).slice(0, 200));
     }
   });
 
-  // Optional: ✅ / ❌ reactions on messages that contain pw_ ids (ops convenience)
+  // Optional: ✅ / ❌ reactions on the bot's own ops messages containing pw_ ids
   if (process.env.CHAMBER_DISCORD_REACTION_APPROVE === "1") {
     client.on(Events.MessageReactionAdd, async (reaction, user) => {
-      if (user.bot) return;
       try {
-        if (reaction.partial) await reaction.fetch();
-        if (reaction.message.partial) await reaction.message.fetch();
-      } catch {
-        return;
-      }
-      const emoji = reaction.emoji.name;
-      if (emoji !== "✅" && emoji !== "❌") return;
-      if (!canDiscordApprove(user.id)) return;
-      const content = reaction.message.content ?? "";
-      const m = content.match(/\b(pw_[a-f0-9]+)\b/i);
-      if (!m) return;
-      // Guarding the group rather than the match: `m` being truthy does not
-      // type the capture as present, and this id decides which pending write
-      // gets approved.
-      const writeId = m[1];
-      if (!writeId) return;
-      const r =
-        emoji === "✅"
-          ? discordApprove(db, writeId, user.id)
-          : discordReject(db, writeId, user.id);
-      const ch = reaction.message.channel;
-      if (ch && "send" in ch) {
-        await ch
-          .send({
-            content: sanitizeDiscordOutbound(`${r.text} (via reaction)`),
-            allowedMentions: { parse: [] },
-          })
-          .catch(() => {});
+        if (user.bot) return;
+        try {
+          if (reaction.partial) await reaction.fetch();
+          if (reaction.message.partial) await reaction.message.fetch();
+        } catch {
+          return;
+        }
+        // Only act on messages authored by this bot inside the configured ops channel
+        // so third-party users cannot spoof `pw_<hex>` messages to trick approvers.
+        if (!client.user || reaction.message.author?.id !== client.user.id) return;
+        const opsChannel = process.env.CHAMBER_DISCORD_OPS_CHANNEL?.trim();
+        if (opsChannel && reaction.message.channelId !== opsChannel) return;
+
+        const emoji = reaction.emoji.name;
+        if (emoji !== "✅" && emoji !== "❌") return;
+        if (!canDiscordApprove(user.id)) return;
+        const content = reaction.message.content ?? "";
+        const m = content.match(/\b(pw_[a-f0-9]+)\b/i);
+        if (!m) return;
+        const writeId = m[1];
+        if (!writeId) return;
+        const r =
+          emoji === "✅"
+            ? discordApprove(db, writeId, user.id)
+            : discordReject(db, writeId, user.id);
+        const ch = reaction.message.channel;
+        if (ch && "send" in ch) {
+          await ch
+            .send({
+              content: sanitizeDiscordOutbound(`${r.text} (via reaction)`),
+              allowedMentions: { parse: [] },
+            })
+            .catch(() => {});
+        }
+      } catch (e) {
+        console.error("discord reaction error:", String(e).slice(0, 200));
       }
     });
   }

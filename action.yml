@@ -92,8 +92,7 @@ runs:
         set -o pipefail
         rc=0
         report="$(node --experimental-strip-types "$CHAMBER_ACTION_PATH/src/cli.ts" verify --json)" || rc=$?
-        echo "report<<CHAMBER_EOF" >> "$GITHUB_OUTPUT"
-        echo "$report" >> "$GITHUB_OUTPUT"
-        echo "CHAMBER_EOF" >> "$GITHUB_OUTPUT"
-        echo "$report"
+        delim="CHAMBER_$(openssl rand -hex 16)"
+        printf 'report<<%s\n%s\n%s\n' "$delim" "$report" "$delim" >> "$GITHUB_OUTPUT"
+        printf '%s\n' "$report"
         exit "$rc"

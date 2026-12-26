@@ -35,8 +35,8 @@
 
 import { spawnSync } from "node:child_process";
 
-/** The whole argv. Silent mode, then the config on stdin. Nothing else is ever passed. */
-export const CURL_FIXED_ARGV: readonly string[] = ["-s", "-K", "-"];
+/** The whole argv. Ignore ~/.curlrc (-q), silent mode, then config on stdin. */
+export const CURL_FIXED_ARGV: readonly string[] = ["-q", "-s", "-K", "-"];
 
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -118,7 +118,13 @@ export function buildCurlInvocation(req: HttpSyncRequest): { argv: string[]; con
     `max-time = ${quoteCurlConfigValue(String(req.timeoutSec))}`,
     `write-out = ${quoteCurlConfigValue("\n%{http_code}")}`,
   ];
-  if (req.followRedirects) lines.push("location");
+  if (req.followRedirects) {
+    lines.push("location");
+    lines.push(`max-redirs = ${quoteCurlConfigValue("5")}`);
+    // Never allow redirects to non-HTTP schemes (file://, gopher://) or HTTPS→HTTP downgrade.
+    const allowedProto = href.startsWith("https://") ? "=https" : "=http,https";
+    lines.push(`proto-redir = ${quoteCurlConfigValue(allowedProto)}`);
+  }
   if (method === "POST") lines.push(`request = ${quoteCurlConfigValue("POST")}`);
   for (const [name, value] of Object.entries(req.headers ?? {})) {
     if (!HEADER_NAME.test(name)) refuse("a header name is not an HTTP token");
@@ -141,9 +147,19 @@ export function httpSync(req: HttpSyncRequest): HttpSyncResult {
     maxBuffer: req.maxBytes ?? DEFAULT_MAX_BYTES,
   });
   const out = r.stdout ?? "";
+  if (r.error || r.status !== 0) {
+    return {
+      status: 0,
+      body: "",
+      exitStatus: r.status,
+      stderr: r.error ? `${r.error.message}${r.stderr ? `\n${r.stderr}` : ""}` : (r.stderr ?? ""),
+    };
+  }
   const nl = out.lastIndexOf("\n");
+  const codeRaw = nl >= 0 ? out.slice(nl + 1).trim() : "";
+  const status = /^\d{3}$/.test(codeRaw) ? Number(codeRaw) : 0;
   return {
-    status: Number(out.slice(nl + 1)) || 0,
+    status,
     body: nl >= 0 ? out.slice(0, nl) : out,
     exitStatus: r.status,
     stderr: r.stderr ?? "",

@@ -126,10 +126,23 @@ export function activateSkillRegistry(
   return Number(r.changes ?? 0) > 0;
 }
 
+/** Reject regex patterns prone to catastrophic backtracking (nested quantifiers / backrefs). */
+function isSafeTriggerRegex(pattern: string): boolean {
+  if (pattern.length > 200) return false;
+  if (/\\[1-9]/.test(pattern)) return false;
+  if (/([+*?]\s*[+*?])/.test(pattern)) return false;
+  // Nested quantifier over a quantified group, e.g. `(a+)+`, `(a*)*`, `(\w+){2,}`
+  if (/\([^)]*[+*][^)]*\)\s*[+*?{]/.test(pattern)) return false;
+  return true;
+}
+
 export function matchSkills(db: DatabaseSync, utterance: string): SkillRecord[] {
   const active = listSkills(db, "active");
   return active.filter((s) => {
     if (!s.triggerPattern) return false;
+    if (!isSafeTriggerRegex(s.triggerPattern)) {
+      return utterance.toLowerCase().includes(s.triggerPattern.toLowerCase());
+    }
     try {
       return new RegExp(s.triggerPattern, "i").test(utterance);
     } catch {

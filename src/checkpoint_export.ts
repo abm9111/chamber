@@ -3,10 +3,18 @@
  * Chamber does not phone home — it writes a JSON receipt you can timestamp.
  */
 
-import { writeFileSync, readFileSync, existsSync, mkdirSync } from "node:fs";
+import {
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import {
   generateKeyPairSync,
+  randomBytes,
   sign as cryptoSign,
   verify as cryptoVerify,
   createPublicKey,
@@ -29,22 +37,39 @@ export interface CheckpointReceipt {
 }
 
 export function buildCheckpointReceipt(db: DatabaseSync): CheckpointReceipt {
-  const mmr = getIncrementalRoot(db);
-  const chain = verifyAuditChain(db);
-  return {
-    format: "chamber_checkpoint_v1",
-    exportedAt: new Date().toISOString(),
-    algorithm: mmr.algorithm,
-    mmrRoot: mmr.rootHash,
-    leafCount: mmr.leafCount,
-    lastSeq: mmr.lastSeq,
-    peaks: mmr.peaks,
-    audit: {
-      ok: chain.ok,
-      checked: chain.checked,
-      reason: chain.reason,
-    },
-  };
+  let startedTx = false;
+  try {
+    db.exec("BEGIN");
+    startedTx = true;
+  } catch {
+    // Already inside a caller transaction; read on the caller's snapshot.
+  }
+  try {
+    const mmr = getIncrementalRoot(db);
+    const chain = verifyAuditChain(db);
+    return {
+      format: "chamber_checkpoint_v1",
+      exportedAt: new Date().toISOString(),
+      algorithm: mmr.algorithm,
+      mmrRoot: mmr.rootHash,
+      leafCount: mmr.leafCount,
+      lastSeq: mmr.lastSeq,
+      peaks: mmr.peaks,
+      audit: {
+        ok: chain.ok,
+        checked: chain.checked,
+        reason: chain.reason,
+      },
+    };
+  } finally {
+    if (startedTx) {
+      try {
+        db.exec("COMMIT");
+      } catch {
+        try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+      }
+    }
+  }
 }
 
 /**
@@ -111,7 +136,7 @@ export function loadOrCreateCheckpointKey(keyPath?: string): {
     return { privateKey, publicKey };
   }
   const key = generateCheckpointKey();
-  mkdirSync(dirname(p), { recursive: true });
+  mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
   writeFileSync(p, key.privateKey, { encoding: "utf8", mode: 0o600 });
   return key;
 }
@@ -150,6 +175,12 @@ export function verifyCheckpointSignature(
 ): { ok: boolean; reason?: string } {
   const sig = receipt.signature;
   if (!sig) return { ok: false, reason: "receipt is unsigned" };
+  if (sig.algorithm !== "ed25519") {
+    return { ok: false, reason: `unsupported signature algorithm: ${String(sig.algorithm)}` };
+  }
+  if (typeof sig.publicKey !== "string" || typeof sig.value !== "string") {
+    return { ok: false, reason: "signature fields are malformed" };
+  }
   if (expectedPublicKey && expectedPublicKey !== sig.publicKey) {
     return { ok: false, reason: "signed by a different key than expected" };
   }
@@ -291,8 +322,15 @@ export function writeCheckpointReceipt(
   outPath: string,
   signed: SignedCheckpointReceipt,
 ): SignedCheckpointReceipt {
-  mkdirSync(dirname(outPath), { recursive: true });
-  writeFileSync(outPath, JSON.stringify(signed, null, 2), "utf8");
+  mkdirSync(dirname(outPath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${outPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(signed, null, 2), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, outPath);
+  } catch (err) {
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
   return signed;
 }
 

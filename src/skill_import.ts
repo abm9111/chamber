@@ -3,7 +3,7 @@
  * Imported skills are never auto-activated.
  */
 
-import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
+import { readFileSync, readdirSync, lstatSync, existsSync } from "node:fs";
 import { join, basename } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { registerSkill } from "./skills_registry.ts";
@@ -76,7 +76,13 @@ export function importSkillDirectory(
   const results: ReturnType<typeof importSkillFile>[] = [];
   for (const name of readdirSync(dir)) {
     const p = join(dir, name);
-    if (!statSync(p).isFile()) continue;
+    let st;
+    try {
+      st = lstatSync(p);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) continue;
     if (!/\.(md|markdown|skill)$/i.test(name)) continue;
     results.push(importSkillFile(db, p));
   }

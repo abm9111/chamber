@@ -21,6 +21,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isLoopbackBase } from "./config.ts";
 import { recordSpend, type SpendChannel } from "./spend.ts";
+import { jsonForTerminal } from "./terminal_text.ts";
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
@@ -155,6 +156,11 @@ async function openaiComplete(
   // file-sourced base, so the two cannot drift apart.
   const local = isLoopbackBase(base);
   const key = process.env.CHAMBER_API_KEY;
+  if (!local && !base.startsWith("https://") && process.env.CHAMBER_ALLOW_INSECURE_HTTP !== "1") {
+    throw new Error(
+      `CHAMBER_MODEL=openai requires https:// for a non-loopback base (${base})`,
+    );
+  }
   if (!key && !local) {
     throw new Error(
       `CHAMBER_MODEL=openai requires CHAMBER_API_KEY for a non-loopback base (${base})`,
@@ -188,11 +194,30 @@ async function openaiComplete(
         messages: input.messages,
         temperature: 0.3,
       }),
+      redirect: "error",
       signal,
     });
     if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`openai complete ${res.status}: ${body.slice(0, 300)}`);
+      let body = "";
+      try {
+        const reader = res.body?.getReader();
+        if (reader) {
+          const dec = new TextDecoder();
+          while (body.length < 1024) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            body += dec.decode(value, { stream: true });
+          }
+          void reader.cancel();
+        } else {
+          body = (await res.text()).slice(0, 1024);
+        }
+      } catch {
+        /* ignore body read error */
+      }
+      const redacted = key && key.length >= 6 ? body.replaceAll(key, "<key>") : body;
+      const clean = jsonForTerminal(redacted.slice(0, 300));
+      throw new Error(`openai complete ${res.status}: ${clean}`);
     }
     data = (await res.json()) as CompletionBody;
   } catch (err) {
@@ -208,19 +233,25 @@ async function openaiComplete(
   // Reasoning models (local and hosted) route their answer to reasoning_content
   // and leave content empty; treat a wholly empty reply as an error, not as "".
   const message = data.choices?.[0]?.message;
-  const text = message?.content?.trim()
-    ? message.content
-    : (message?.reasoning_content ?? "");
+  const contentStr = typeof message?.content === "string" ? message.content : "";
+  const reasoningStr =
+    typeof message?.reasoning_content === "string" ? message.reasoning_content : "";
+  const text = contentStr.trim() ? contentStr : reasoningStr;
   if (!text) {
     throw new Error(
       "openai complete returned no content (checked content and reasoning_content)",
     );
   }
-  const inputTokens = data.usage?.prompt_tokens ?? estimateTokens(
-    input.messages.map((m) => m.content).join("\n"),
-  );
+  const rawPrompt = data.usage?.prompt_tokens;
+  const rawComp = data.usage?.completion_tokens;
+  const inputTokens =
+    typeof rawPrompt === "number" && Number.isFinite(rawPrompt) && rawPrompt >= 0
+      ? Math.floor(rawPrompt)
+      : estimateTokens(input.messages.map((m) => m.content).join("\n"));
   const outputTokens =
-    data.usage?.completion_tokens ?? estimateTokens(text);
+    typeof rawComp === "number" && Number.isFinite(rawComp) && rawComp >= 0
+      ? Math.floor(rawComp)
+      : estimateTokens(text);
   // rough default pricing if API omits; override via env micros later
   const costUsd = inputTokens * 0.00000015 + outputTokens * 0.0000006;
   return {

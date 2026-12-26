@@ -234,14 +234,11 @@ function open(): DatabaseSync {
     });
   } catch (err) {
     process.stderr.write(
-      `chamber: WARNING — could not open the database at ${requested}: ` +
+      `chamber: ERROR — could not open the database at ${requested}: ` +
         `${formatErrorChain(err).join("; ")}\n` +
-        `chamber: WARNING — storing data at :memory: instead. ` +
-        `Data written now will NOT be in ${requested}; it is discarded when ` +
-        `this command exits.\n`,
+        `chamber: refusing to fall back to :memory: (would mask corruption or drift).\n`,
     );
-    resolvedDbPath = ":memory:";
-    return openChamberDb(":memory:");
+    process.exit(1);
   }
 }
 
@@ -561,7 +558,12 @@ function cmdApprove(db: DatabaseSync, writeId: string): void {
     process.exitCode = 1;
     return;
   }
-  markApplied(db, id);
+  const applied = markApplied(db, id);
+  if (!applied.ok) {
+    console.error(applied.reason);
+    process.exitCode = 1;
+    return;
+  }
   console.log(`approved + applied ${id}`);
   printQueue(db);
 }
@@ -2536,11 +2538,26 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         break;
       }
-      let args = {};
-      if (rest[2]) {
-        try { args = JSON.parse(rest.slice(2).join(" ")); } catch { args = {}; }
+      let args: Record<string, unknown> = {};
+      if (rest[2] !== undefined) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rest.slice(2).join(" "));
+        } catch (err) {
+          console.error(
+            `invalid JSON arguments for mcp-call: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          process.exitCode = 1;
+          break;
+        }
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          console.error("mcp-call arguments must be a JSON object");
+          process.exitCode = 1;
+          break;
+        }
+        args = parsed as Record<string, unknown>;
       }
-      const r = mcpGatedCall(db, url, tool, args as Record<string, unknown>);
+      const r = mcpGatedCall(db, url, tool, args);
       if (!r.ok) {
         console.error(r.reason);
         process.exitCode = 1;

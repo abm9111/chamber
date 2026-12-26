@@ -44,7 +44,13 @@ probe_exit() {
   # $1 = probe filename, $2… = leading env assignments
   _p="$1"
   shift
-  env "$@" timeout 150 node --experimental-strip-types "$REPO/probes/$_p" >/dev/null 2>&1
+  if command -v timeout >/dev/null 2>&1; then
+    env "$@" timeout 150 node --experimental-strip-types "$REPO/probes/$_p" >/dev/null 2>&1
+  elif command -v gtimeout >/dev/null 2>&1; then
+    env "$@" gtimeout 150 node --experimental-strip-types "$REPO/probes/$_p" >/dev/null 2>&1
+  else
+    env "$@" node --experimental-strip-types "$REPO/probes/$_p" >/dev/null 2>&1
+  fi
   echo "$?"
 }
 
@@ -125,7 +131,8 @@ probe_exit() {
   if [ -f "$RELEASE_BIN" ]; then
     node --experimental-strip-types --input-type=module -e '
       const { openChamberDb } = await import(process.env.RELEASE_DIR + "/src/db.ts");
-      const db = openChamberDb(process.env.HOME + "/.local/share/chamber/chamber.sqlite");
+      const dbFile = (process.env.CHAMBER_DB && process.env.CHAMBER_DB.trim()) || (process.env.HOME + "/.local/share/chamber/chamber.sqlite");
+      const db = openChamberDb(dbFile);
       const one = (label, sql, ...p) => {
         try { console.log(label.padEnd(26) + db.prepare(sql).get(...p).c); }
         catch (e) { console.log(label.padEnd(26) + "ERROR: " + e.message); }
@@ -153,15 +160,26 @@ probe_exit() {
   echo
   cd "$REPO" 2>/dev/null || exit 0
   echo '```'
-  npm run test 2>&1 | tail -2
-  printf 'typecheck errors: '
-  npx tsc --noEmit 2>&1 | grep -c "error TS"
+  test_out=$(npm run test 2>&1)
+  test_rc=$?
+  printf '%s\n' "$test_out" | tail -2
+  echo "test exit code: $test_rc"
+  tsc_out=$(./node_modules/.bin/tsc --noEmit 2>&1 || npx tsc --noEmit 2>&1)
+  tsc_rc=$?
+  tsc_errs=$(printf '%s\n' "$tsc_out" | grep -c "error TS" || true)
+  echo "typecheck exit code: $tsc_rc (errors: $tsc_errs)"
   echo
   echo "probe exit codes (0 = the defect it asserts is absent):"
   echo "  gate_audit            $(probe_exit gate_audit.ts)"
   echo "  pin_bypass            $(probe_exit pin_bypass.ts)"
   echo "  verify_partial_drift  $(probe_exit verify_partial_drift.ts)"
+  echo "  verify_relocation     $(probe_exit verify_relocation_exit.ts)"
+  echo "  backtest_orphan_sweep $(probe_exit backtest_orphan_sweep.ts)"
   echo "  debt_paraphrase       $(probe_exit debt_paraphrase.ts)"
+  echo "  claim_support         $(probe_exit claim_support.ts)"
+  echo "  check_declared_notes  $(probe_exit check_declared_notes.ts)"
+  echo "  harness_decl_guards   $(probe_exit harness_declaration_guards.ts)"
+  echo "  minilm_session        $(probe_exit minilm_session.ts)"
   echo "  sandbox_escape        $(probe_exit sandbox_escape.ts CHAMBER_SANDBOX_REQUIRED=1)"
   echo '```'
   echo

@@ -1,7 +1,15 @@
 import { MessageChannel, Worker, receiveMessageOnPort, type MessagePort } from "node:worker_threads";
-import { minilmServeCommand, noteMinilmStderr } from "./embedder.ts";
+import {
+  MINILM_WEIGHTS_REFUSED_EXIT,
+  MinilmIntegrityError,
+  minilmServeCommand,
+  noteMinilmStderr,
+  refusalDetail,
+} from "./embedder.ts";
+import { jsonForTerminal } from "./terminal_text.ts";
 
 const REPLY_LIMIT = 64 * 1024 * 1024;
+const STDERR_LIMIT = 64 * 1024;
 const SEND_TIMEOUT_MS = 180_000;
 const STOP_WAIT_MS = 2_000;
 const ROUNDTRIP_MS = 10_000;
@@ -14,6 +22,7 @@ export interface MinilmSession {
 }
 
 interface WorkerReply {
+  reqId?: number;
   ok?: boolean;
   vectors?: number[][];
   stderr?: string;
@@ -28,6 +37,7 @@ const WORKER_SOURCE = String.raw`
 const { parentPort } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
 const REPLY_LIMIT = ${REPLY_LIMIT};
+const STDERR_LIMIT = ${STDERR_LIMIT};
 const STOP_WAIT_MS = ${STOP_WAIT_MS};
 let port = null;
 let flag = null;
@@ -35,11 +45,20 @@ let pidSlot = null;
 let child = null;
 let owner = null;
 let request = null;
+let activeReqId = 0;
 let stdout = "";
 let stderrPending = "";
 const states = new WeakMap();
 
+function appendStderr(chunk) {
+  stderrPending += chunk;
+  if (stderrPending.length > STDERR_LIMIT) {
+    stderrPending = stderrPending.slice(-STDERR_LIMIT);
+  }
+}
+
 function reply(message) {
+  message.reqId = activeReqId;
   message.stderr = (message.stderr || "") + stderrPending;
   stderrPending = "";
   port.postMessage(message);
@@ -146,7 +165,7 @@ function bind(target) {
   });
   target.stderr.on("data", (chunk) => {
     if (owner !== target) return;
-    stderrPending += chunk;
+    appendStderr(chunk);
   });
   let drainTimer = null;
   let gone = false;
@@ -163,8 +182,8 @@ function bind(target) {
     }
     const note = state.reason || (state.stdoutLost && code === null ? "embed_minilm: stdout closed" : "");
     if (note) {
-      if (stderrPending && !stderrPending.endsWith("\n")) stderrPending += "\n";
-      stderrPending += note;
+      if (stderrPending && !stderrPending.endsWith("\n")) appendStderr("\n");
+      appendStderr(note);
     }
     finishRequest(target, { ok: false, status: code, gone: code === 0 && !note });
   };
@@ -177,7 +196,7 @@ function bind(target) {
   target.on("error", (err) => {
     if (!isCurrent(target)) return;
     detachChild(target);
-    stderrPending += String(err);
+    appendStderr(String(err));
     finishRequest(target, { ok: false, status: null });
   });
 }
@@ -216,6 +235,7 @@ parentPort.on("message", (msg) => {
     Atomics.notify(flag, 0, 1);
     return;
   }
+  activeReqId = msg.reqId || 0;
   if (msg.op === "start") {
     try {
       if (child) {
@@ -287,7 +307,12 @@ parentPort.on("message", (msg) => {
 `.trim();
 
 function failed(status: number | null, stderr: string): Error {
-  return new Error(`embed_minilm failed (${status}): ${stderr.slice(-400)}`);
+  if (status === MINILM_WEIGHTS_REFUSED_EXIT) {
+    return new MinilmIntegrityError(refusalDetail(stderr));
+  }
+  return new Error(
+    `embed_minilm failed (${status}): ${jsonForTerminal(stderr.slice(-400))}`,
+  );
 }
 
 export function createMinilmSession(opts?: { command?: string[] }): MinilmSession {
@@ -302,6 +327,7 @@ export function createMinilmSession(opts?: { command?: string[] }): MinilmSessio
   let replied = false;
   let started = 0;
   let restartsUsed = 0;
+  let nextReqId = 1;
   const session: MinilmSession = {
     cleanupError: undefined,
     send(payload) {
@@ -385,13 +411,23 @@ export function createMinilmSession(opts?: { command?: string[] }): MinilmSessio
     return got.message as WorkerReply;
   }
 
-  function roundtrip(message: object, timeoutMs: number): WorkerReply & { timeout?: boolean } {
+  function roundtrip(
+    message: Record<string, unknown>,
+    timeoutMs: number,
+  ): WorkerReply & { timeout?: boolean } {
     ensureWorker();
+    const reqId = nextReqId++;
     Atomics.store(flag!, 0, 0);
-    worker!.postMessage(message);
+    worker!.postMessage({ ...message, reqId });
     const status = Atomics.wait(flag!, 0, 0, timeoutMs);
     if (status === "timed-out") return { timeout: true };
-    return takeMessage();
+    const got = takeMessage();
+    if (got.reqId !== undefined && got.reqId !== reqId) {
+      dead = true;
+      void worker?.terminate();
+      throw failed(null, `protocol desync: expected reqId ${reqId}, got ${got.reqId}`);
+    }
+    return got;
   }
 
   function startChild(): void {
@@ -430,6 +466,11 @@ export function createMinilmSession(opts?: { command?: string[] }): MinilmSessio
       if (late !== "timed-out") {
         const trailed = takeMessage();
         if (trailed.stderr) noteMinilmStderr(trailed.stderr);
+      } else {
+        // Unrecovered timeout: terminate the worker so a late reply can never
+        // desynchronize subsequent requests.
+        dead = true;
+        void worker?.terminate();
       }
       childAlive = false;
       if (!replied) dead = true;

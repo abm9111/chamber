@@ -12,7 +12,7 @@
 
 import type { DatabaseSync } from "node:sqlite";
 import { appendAudit } from "./audit.ts";
-import { newId } from "./hash.ts";
+import { newId, sha256 } from "./hash.ts";
 import type { ActivateResult, ActivateSkillInput } from "./types.ts";
 import { openDeliberation } from "./faculty.ts";
 import { skillSecretScanRefuse } from "./secret_scan.ts";
@@ -98,7 +98,7 @@ function openHolds(db: DatabaseSync, skillId: string): { id: string; kind: strin
   return db
     .prepare(
       `SELECT id, kind FROM skill_holds
-       WHERE skill_id = ? AND released_at IS NULL`,
+       WHERE skill_id = ? AND released_at IS NULL AND kind != 'shadow_would_refuse'`,
     )
     .all(skillId) as { id: string; kind: string }[];
 }
@@ -183,9 +183,9 @@ export function tryActivateSkill(
     // 1b. Credential pattern scan on skill body (fail closed)
     const skillRow = db
       .prepare(
-        `SELECT body, content_hash AS contentHash FROM skill_registry WHERE id = ?`,
+        `SELECT id, body, content_hash AS contentHash FROM skill_registry WHERE id = ? OR name = ? LIMIT 1`,
       )
-      .get(skillId) as { body: string; contentHash: string } | undefined;
+      .get(skillId, skillId) as { id: string; body: string; contentHash: string } | undefined;
     if (skillRow?.body) {
       const secretRefuse = skillSecretScanRefuse(skillRow.body);
       if (secretRefuse) {
@@ -252,7 +252,15 @@ export function tryActivateSkill(
     }
 
     // 3. Mutation vs last CLEARED snapshot (FM-3)
+    // Never trust caller-supplied currentContentHash over the stored skill body:
+    // if the skill exists in skill_registry, hash its actual body on the server side.
+    const actualBodyHash = skillRow ? sha256(skillRow.body) : null;
     const cleared = latestClearedSnapshot(db, skillId);
+    const hashDiverged =
+      cleared !== undefined &&
+      cleared.cleared_hash !== null &&
+      (cleared.cleared_hash !== currentContentHash ||
+        (actualBodyHash !== null && cleared.cleared_hash !== actualBodyHash));
     if (!cleared || !cleared.cleared_hash) {
       if (mode === "teeth") {
         const hid = openHold(db, skillId, "mutation_pending", "mutation");
@@ -266,7 +274,7 @@ export function tryActivateSkill(
       }
       openHold(db, skillId, "shadow_would_refuse", "mutation");
       wouldRefuse.push("no_cleared_snapshot");
-    } else if (cleared.cleared_hash !== currentContentHash) {
+    } else if (hashDiverged) {
       if (mode === "teeth") {
         const hid = openHold(db, skillId, "mutation_pending", "mutation");
         emitGate(db, {
@@ -278,6 +286,7 @@ export function tryActivateSkill(
           detail: {
             cleared_hash: cleared.cleared_hash,
             current: currentContentHash,
+            actualBodyHash,
           },
         });
         db.exec("COMMIT");
@@ -392,6 +401,24 @@ export function tryActivateSkill(
           deliberationId: delib.id,
         };
       }
+    }
+
+    if (!skillRow) {
+      db.exec("ROLLBACK");
+      emitRefusal(db, {
+        turnId,
+        gate: "activate",
+        action: "blocked",
+        subjectKind: "skill",
+        subjectId: skillId,
+        detail: { reason: "skill_not_registered" },
+      });
+      return {
+        ok: false,
+        status: "REFUSED",
+        holdIds: [],
+        reason: `skill not found in skill_registry: ${skillId}`,
+      };
     }
 
     emitGate(db, {

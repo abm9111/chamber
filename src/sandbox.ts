@@ -13,11 +13,12 @@
 import { spawnSync } from "node:child_process";
 import {
   mkdtempSync,
+  realpathSync,
   writeFileSync,
   rmSync,
 } from "node:fs";
 import { join, dirname, resolve } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 
 export type SandboxBackend = "bwrap" | "docker" | "subprocess" | "none";
@@ -82,10 +83,40 @@ function which(bin: string): boolean {
 function runtimeBindFor(cmd: string): string[] {
   const resolved = absolutePathOf(cmd);
   if (!resolved) return [];
-  const prefix = resolve(dirname(resolved), "..");
+  let real: string;
+  try {
+    real = realpathSync(resolved);
+  } catch {
+    return [];
+  }
+  const prefix = resolve(dirname(real), "..");
   const segments = prefix.split("/").filter(Boolean);
   if (segments.length < 2) return [];
+  // Never bind a user home directory, any ancestor of $HOME, or ~/.local
+  // (where Chamber's own database lives).
+  let home: string;
+  try {
+    home = realpathSync(homedir());
+  } catch {
+    home = resolve(homedir());
+  }
+  if (
+    prefix === home ||
+    home.startsWith(`${prefix}/`) ||
+    prefix === resolve(home, ".local") ||
+    (segments.length === 2 && (segments[0] === "home" || segments[0] === "Users"))
+  ) {
+    return [];
+  }
   return ["--ro-bind-try", prefix, prefix];
+}
+
+function runtimeCommandFor(runtime: SandboxRequest["runtime"]): string {
+  return runtime === "python"
+    ? "python3"
+    : runtime === "bash"
+      ? "bash"
+      : process.execPath;
 }
 
 function absolutePathOf(cmd: string): string | null {
@@ -183,7 +214,7 @@ const ISOLATION_PROBE_SOURCE = `
   console.log(JSON.stringify({ ran: true, reachedNet, read, confined: !reachedNet && !read }));
 `;
 
-let isolationProbeCache: { backend: SandboxBackend; ok: boolean } | null = null;
+const isolationProbeCache = new Map<string, boolean>();
 
 /**
  * Demonstrate that `backend` confines execution, instead of believing its name.
@@ -197,11 +228,18 @@ let isolationProbeCache: { backend: SandboxBackend; ok: boolean } | null = null;
  * back confined. A stub passes the payload through and the probe reports
  * escape; a broken or missing binary fails to run at all. Both refuse.
  *
- * Cached per process and per backend: this costs one spawn, and the answer
- * cannot change without the process's PATH or env changing under it.
+ * Cached per process, backend, runtime, and resolved runtime path so a later
+ * PATH change or different runtime bind is re-probed.
  */
-function isolationHolds(backend: SandboxBackend): boolean {
-  if (isolationProbeCache?.backend === backend) return isolationProbeCache.ok;
+function isolationHolds(
+  backend: SandboxBackend,
+  runtime: SandboxRequest["runtime"] = "node",
+): boolean {
+  const targetCmd = runtimeCommandFor(runtime);
+  const resolvedTarget = absolutePathOf(targetCmd) ?? targetCmd;
+  const cacheKey = `${backend}:${runtime}:${resolvedTarget}`;
+  const cached = isolationProbeCache.get(cacheKey);
+  if (cached !== undefined) return cached;
   // Fail-closed default: an unconfined verdict is the safe one if any path
   // below fails to assign.
   // eslint-disable-next-line no-useless-assignment
@@ -214,9 +252,10 @@ function isolationHolds(backend: SandboxBackend): boolean {
       source: ISOLATION_PROBE_SOURCE,
       timeoutMs: 10_000,
     };
+    const extraBinds = runtime === "node" ? [] : runtimeBindFor(targetCmd);
     // Call the backend runner directly. Routing through runInSandbox would
     // re-enter this check and recurse.
-    const r = backend === "bwrap" ? runBwrap(req, dir, script) : null;
+    const r = backend === "bwrap" ? runBwrap(req, dir, script, extraBinds) : null;
     ok = !!r?.ok && r.stdout.includes('"confined":true');
   } catch {
     ok = false;
@@ -227,13 +266,13 @@ function isolationHolds(backend: SandboxBackend): boolean {
       /* ignore */
     }
   }
-  isolationProbeCache = { backend, ok };
+  isolationProbeCache.set(cacheKey, ok);
   return ok;
 }
 
 /** Test seam: drop the memoised probe result. */
 export function resetIsolationProbe(): void {
-  isolationProbeCache = null;
+  isolationProbeCache.clear();
 }
 
 export function detectSandboxBackend(): SandboxBackend {
@@ -323,15 +362,11 @@ function runBwrap(
   req: SandboxRequest,
   dir: string,
   script: string,
+  extraBinds: string[] = [],
 ): Omit<SandboxResult, "backend" | "sourceHash" | "workDir"> {
   const timeoutMs = req.timeoutMs ?? 5_000;
   const maxOut = req.maxOutputBytes ?? 64_000;
-  const cmd =
-    req.runtime === "python"
-      ? "python3"
-      : req.runtime === "bash"
-        ? "bash"
-        : process.execPath;
+  const cmd = runtimeCommandFor(req.runtime);
   const innerArgs =
     req.runtime === "node"
       ? [cmd, "--experimental-strip-types", script, ...(req.args ?? [])]
@@ -386,6 +421,7 @@ function runBwrap(
     "/lib64",
     "/lib64",
     ...runtimeBind,
+    ...extraBinds,
     "--dev",
     "/dev",
     "--proc",
@@ -448,7 +484,7 @@ export function runInSandbox(req: SandboxRequest): SandboxResult {
           ? `sandbox required but ${backend} does not isolate ` +
             `(isolating backends: ${[...ISOLATING_BACKENDS].join(", ")}). ` +
             SANDBOX_OPT_OUT
-          : !isolationHolds(backend)
+          : !isolationHolds(backend, req.runtime)
             ? `sandbox required and ${backend} was selected, but it did not ` +
               `confine a probe — treating the name as unproven. ` +
               SANDBOX_OPT_OUT

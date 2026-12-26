@@ -51,10 +51,22 @@ function rawKey(): string | null {
 /** True when the value is 32 bytes of key material rather than a passphrase. */
 function directKey(raw: string): Buffer | null {
   if (/^[0-9a-fA-F]{64}$/.test(raw)) return Buffer.from(raw, "hex");
-  // Buffer.from(_, "base64") never throws -- it drops non-base64 characters --
-  // so the length check is what decides, not a try/catch.
-  const b = Buffer.from(raw, "base64");
-  return b.length === 32 ? b : null;
+  // Require strict canonical 32-byte base64 (43 unpadded or 44 padded chars,
+  // pure base64 alphabet, and round-trip equality) so passphrases with spaces
+  // or punctuation never silently strip characters and bypass scryptSync.
+  if (
+    (raw.length === 43 || raw.length === 44) &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(raw)
+  ) {
+    const b = Buffer.from(raw, "base64");
+    if (
+      b.length === 32 &&
+      b.toString("base64").replace(/=+$/, "") === raw.replace(/=+$/, "")
+    ) {
+      return b;
+    }
+  }
+  return null;
 }
 
 /** v1 derivation, kept verbatim so blobs sealed by it still open. */

@@ -11,7 +11,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, lstatSync } from "node:fs";
 import { join, relative, extname } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { sha256 } from "./hash.ts";
@@ -168,7 +168,20 @@ export function fileMerkleRoot(chunks: CodeChunk[]): FileMerkle {
   };
 }
 
-function walk(dir: string, out: string[] = []): string[] {
+function walk(
+  dir: string,
+  out: string[] = [],
+  seenDirs: Set<string> = new Set(),
+): string[] {
+  try {
+    const dirSt = lstatSync(dir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return out;
+    const key = `${dirSt.dev}:${dirSt.ino}`;
+    if (seenDirs.has(key)) return out;
+    seenDirs.add(key);
+  } catch {
+    return out;
+  }
   let entries: string[];
   try {
     entries = readdirSync(dir);
@@ -180,12 +193,13 @@ function walk(dir: string, out: string[] = []): string[] {
     const p = join(dir, name);
     let st;
     try {
-      st = statSync(p);
+      st = lstatSync(p);
     } catch {
       continue;
     }
-    if (st.isDirectory()) walk(p, out);
-    else if (CODE_EXT.has(extname(name).toLowerCase())) out.push(p);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) walk(p, out, seenDirs);
+    else if (st.isFile() && CODE_EXT.has(extname(name).toLowerCase())) out.push(p);
   }
   return out;
 }

@@ -22,6 +22,7 @@ import {
   registerSlackPendingHook,
 } from "./slack_ops.ts";
 import { listPendingQueue } from "./approvals.ts";
+import { applyModelEnv, loadConfig } from "./config.ts";
 
 async function main(): Promise<void> {
   if (!process.env.SLACK_BOT_TOKEN || !process.env.SLACK_APP_TOKEN) {
@@ -48,6 +49,7 @@ async function main(): Promise<void> {
     socketMode: true,
   });
 
+  applyModelEnv(loadConfig());
   const db = openSlackDb();
   registerSlackPendingHook();
   if (slackTalkAllowlist().size === 0) {
@@ -56,137 +58,157 @@ async function main(): Promise<void> {
 
   // ── Mentions → gated turn ─────────────────────────────────────────
   app.event("app_mention", async ({ event, say }) => {
-    if ((event as { bot_id?: string }).bot_id) return;
-    // Before anything is parsed or written. A mention is addressing the bot
-    // directly, so a refused user is told why.
-    if (!canSlackTalk(event.user ?? "unknown")) {
-      await say({ text: SLACK_TALK_REFUSAL, thread_ts: event.thread_ts ?? event.ts });
-      return;
-    }
-    const text = (event.text ?? "").replace(/<@[^>]+>/g, "").trim();
-    if (!text) return;
     try {
-      const reply = gatedSlackTurn(db, text, {
-        channelId: event.channel,
-        userId: event.user ?? "unknown",
-        threadTs: event.thread_ts,
-      });
-      await say({
-        text: reply,
-        thread_ts: event.thread_ts ?? event.ts,
-      });
+      if ((event as { bot_id?: string }).bot_id) return;
+      // Before anything is parsed or written. A mention is addressing the bot
+      // directly, so a refused user is told why.
+      if (!canSlackTalk(event.user ?? "unknown")) {
+        await say({ text: SLACK_TALK_REFUSAL, thread_ts: event.thread_ts ?? event.ts });
+        return;
+      }
+      const text = (event.text ?? "").replace(/<@[^>]+>/g, "").trim();
+      if (!text) return;
+      try {
+        const reply = gatedSlackTurn(db, text, {
+          channelId: event.channel,
+          userId: event.user ?? "unknown",
+          threadTs: event.thread_ts,
+        });
+        await say({
+          text: reply,
+          thread_ts: event.thread_ts ?? event.ts,
+        });
+      } catch (e) {
+        await say({
+          text: `Chamber error: ${String(e).slice(0, 200)}`,
+          thread_ts: event.thread_ts ?? event.ts,
+        });
+      }
     } catch (e) {
-      await say({
-        text: `Chamber error: ${String(e).slice(0, 200)}`,
-        thread_ts: event.thread_ts ?? event.ts,
-      });
+      console.error("[slack] app_mention handler error:", e instanceof Error ? e.message : String(e));
     }
   });
 
   // ── DMs ───────────────────────────────────────────────────────────
   app.message(async ({ message, say }) => {
-    const m = message as {
-      channel_type?: string;
-      bot_id?: string;
-      subtype?: string;
-      text?: string;
-      user?: string;
-      channel?: string;
-      thread_ts?: string;
-      ts?: string;
-    };
-    if (m.channel_type !== "im") return;
-    if (m.bot_id || m.subtype) return;
-    if (!canSlackTalk(m.user ?? "unknown")) {
-      await say({ text: SLACK_TALK_REFUSAL });
-      return;
-    }
-    const text = (m.text ?? "").trim();
-    if (!text) return;
     try {
-      const reply = gatedSlackTurn(db, text, {
-        channelId: m.channel ?? "dm",
-        userId: m.user ?? "unknown",
-      });
-      await say({ text: reply });
+      const m = message as {
+        channel_type?: string;
+        bot_id?: string;
+        subtype?: string;
+        text?: string;
+        user?: string;
+        channel?: string;
+        thread_ts?: string;
+        ts?: string;
+      };
+      if (m.channel_type !== "im") return;
+      if (m.bot_id || m.subtype) return;
+      if (!canSlackTalk(m.user ?? "unknown")) {
+        await say({ text: SLACK_TALK_REFUSAL });
+        return;
+      }
+      const text = (m.text ?? "").trim();
+      if (!text) return;
+      try {
+        const reply = gatedSlackTurn(db, text, {
+          channelId: m.channel ?? "dm",
+          userId: m.user ?? "unknown",
+        });
+        await say({ text: reply });
+      } catch (e) {
+        await say({ text: `Chamber error: ${String(e).slice(0, 200)}` });
+      }
     } catch (e) {
-      await say({ text: `Chamber error: ${String(e).slice(0, 200)}` });
+      console.error("[slack] message handler error:", e instanceof Error ? e.message : String(e));
     }
   });
 
   // ── Slash /chamber ────────────────────────────────────────────────
   app.command("/chamber", async ({ command, ack, respond, client }) => {
-    await ack();
-    if (!canSlackTalk(command.user_id)) {
-      await respond({ response_type: "ephemeral", text: SLACK_TALK_REFUSAL });
-      return;
-    }
     try {
-      const result = handleChamberSlash(db, command.text ?? "", {
-        userId: command.user_id,
-        channelId: command.channel_id,
-      });
-      await respond({
-        response_type: "ephemeral",
-        text: result.ephemeral.slice(0, 3900),
-      });
-      if (result.publicReply) {
-        await client.chat.postMessage({
-          channel: command.channel_id,
-          text: result.publicReply.slice(0, 3900),
-          thread_ts: command.thread_ts,
+      await ack();
+      if (!canSlackTalk(command.user_id)) {
+        await respond({ response_type: "ephemeral", text: SLACK_TALK_REFUSAL });
+        return;
+      }
+      try {
+        const result = handleChamberSlash(db, command.text ?? "", {
+          userId: command.user_id,
+          channelId: command.channel_id,
+        });
+        await respond({
+          response_type: "ephemeral",
+          text: result.ephemeral.slice(0, 3900),
+        });
+        if (result.publicReply) {
+          await client.chat.postMessage({
+            channel: command.channel_id,
+            text: result.publicReply.slice(0, 3900),
+            thread_ts: command.thread_ts,
+          });
+        }
+      } catch (e) {
+        await respond({
+          response_type: "ephemeral",
+          text: `error: ${String(e).slice(0, 200)}`,
         });
       }
     } catch (e) {
-      await respond({
-        response_type: "ephemeral",
-        text: `error: ${String(e).slice(0, 200)}`,
-      });
+      console.error("[slack] /chamber handler error:", e instanceof Error ? e.message : String(e));
     }
   });
 
   // ── Interactive approve / reject ──────────────────────────────────
   app.action("chamber_approve", async ({ body, action, ack, respond, client }) => {
-    await ack();
-    const userId = body.user.id;
-    const writeId =
-      action.type === "button" ? String(action.value ?? "") : "";
-    const r = slackApprove(db, writeId, userId);
-    await respond({ response_type: "ephemeral", text: r.text });
-    if (r.ok && body.channel?.id && (body as { message?: { ts?: string } }).message?.ts) {
-      await client.chat.update({
-        channel: body.channel.id,
-        ts: (body as { message: { ts: string } }).message.ts,
-        text: r.text,
-        blocks: [
-          {
-            type: "section",
-            text: { type: "mrkdwn", text: `✅ ${r.text} by <@${userId}>` },
-          },
-        ],
-      });
+    try {
+      await ack();
+      const userId = body.user.id;
+      const writeId =
+        action.type === "button" ? String(action.value ?? "") : "";
+      const r = slackApprove(db, writeId, userId);
+      await respond({ response_type: "ephemeral", text: r.text });
+      if (r.ok && body.channel?.id && (body as { message?: { ts?: string } }).message?.ts) {
+        await client.chat.update({
+          channel: body.channel.id,
+          ts: (body as { message: { ts: string } }).message.ts,
+          text: r.text,
+          blocks: [
+            {
+              type: "section",
+              text: { type: "mrkdwn", text: `✅ ${r.text} by <@${userId}>` },
+            },
+          ],
+        });
+      }
+    } catch (e) {
+      console.error("[slack] chamber_approve handler error:", e instanceof Error ? e.message : String(e));
     }
   });
 
   app.action("chamber_reject", async ({ body, action, ack, respond, client }) => {
-    await ack();
-    const userId = body.user.id;
-    const writeId =
-      action.type === "button" ? String(action.value ?? "") : "";
-    const r = slackReject(db, writeId, userId);
-    await respond({ response_type: "ephemeral", text: r.text });
-    if (r.ok && body.channel?.id && (body as { message?: { ts?: string } }).message?.ts) {
-      await client.chat.update({
-        channel: body.channel.id,
-        ts: (body as { message: { ts: string } }).message.ts,
-        text: r.text,
-        blocks: [
-          {
-            type: "section",
-            text: { type: "mrkdwn", text: `❌ ${r.text} by <@${userId}>` },
-          },
-        ],
-      });
+    try {
+      await ack();
+      const userId = body.user.id;
+      const writeId =
+        action.type === "button" ? String(action.value ?? "") : "";
+      const r = slackReject(db, writeId, userId);
+      await respond({ response_type: "ephemeral", text: r.text });
+      if (r.ok && body.channel?.id && (body as { message?: { ts?: string } }).message?.ts) {
+        await client.chat.update({
+          channel: body.channel.id,
+          ts: (body as { message: { ts: string } }).message.ts,
+          text: r.text,
+          blocks: [
+            {
+              type: "section",
+              text: { type: "mrkdwn", text: `❌ ${r.text} by <@${userId}>` },
+            },
+          ],
+        });
+      }
+    } catch (e) {
+      console.error("[slack] chamber_reject handler error:", e instanceof Error ? e.message : String(e));
     }
   });
 

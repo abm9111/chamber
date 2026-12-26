@@ -8,7 +8,7 @@
 
 import type { DatabaseSync } from "node:sqlite";
 import { newId, sha256 } from "./hash.ts";
-import { proposeWrite } from "./approvals.ts";
+import { proposeWrite, decideWrite, markApplied } from "./approvals.ts";
 import { appendAudit } from "./audit.ts";
 import { recordSpend } from "./spend.ts";
 
@@ -361,58 +361,141 @@ export function runDreamCycle(db: DatabaseSync): {
   return { proposals, spendId };
 }
 
-/** Accept a memory proposal (human). Applies layer change / forget. */
+/** Accept or reject a memory proposal (human). Applies layer change / forget transactionally. */
 export function resolveMemoryProposal(
   db: DatabaseSync,
   proposalId: string,
   decision: "accepted" | "rejected",
   by = "human",
 ): boolean {
-  const row = db
-    .prepare(
-      `SELECT id, kind, memory_id, to_layer, status FROM memory_proposal WHERE id = ?`,
-    )
-    .get(proposalId) as
-    | {
-        id: string;
-        kind: string;
-        memory_id: string | null;
-        to_layer: string | null;
-        status: string;
-      }
-    | undefined;
-  if (!row || row.status !== "pending") return false;
+  let ownTx = false;
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    ownTx = true;
+  } catch {
+    /* already inside caller transaction */
+  }
+  try {
+    const row = db
+      .prepare(
+        `SELECT id, kind, memory_id, to_layer, status, pending_write_id
+         FROM memory_proposal WHERE id = ?`,
+      )
+      .get(proposalId) as
+      | {
+          id: string;
+          kind: string;
+          memory_id: string | null;
+          to_layer: string | null;
+          status: string;
+          pending_write_id: string | null;
+        }
+      | undefined;
+    if (!row || row.status !== "pending") {
+      if (ownTx) db.exec("ROLLBACK");
+      return false;
+    }
 
-  if (decision === "rejected") {
+    if (decision === "rejected") {
+      if (row.pending_write_id) {
+        const pw = db
+          .prepare(`SELECT status FROM pending_write WHERE id = ?`)
+          .get(row.pending_write_id) as { status: string } | undefined;
+        if (pw?.status === "pending") {
+          decideWrite(db, row.pending_write_id, "rejected", by, `memory_proposal:${proposalId}`);
+        }
+      }
+      db.prepare(
+        `UPDATE memory_proposal
+         SET status = 'rejected', resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), resolved_by = ?
+         WHERE id = ?`,
+      ).run(by, proposalId);
+      appendAudit(db, {
+        category: "approval",
+        action: "memory_proposal_rejected",
+        actor: by,
+        subjectKind: "memory",
+        subjectId: row.memory_id ?? proposalId,
+        detail: { proposalId, kind: row.kind, pendingWriteId: row.pending_write_id },
+      });
+      if (ownTx) db.exec("COMMIT");
+      return true;
+    }
+
+    // Accepting: refuse if the linked pending_write was already rejected, expired, or deleted.
+    if (row.pending_write_id) {
+      const pw = db
+        .prepare(`SELECT status FROM pending_write WHERE id = ?`)
+        .get(row.pending_write_id) as { status: string } | undefined;
+      if (!pw || pw.status === "rejected" || pw.status === "expired") {
+        if (ownTx) db.exec("ROLLBACK");
+        return false;
+      }
+      if (pw.status === "pending") {
+        const dec = decideWrite(
+          db,
+          row.pending_write_id,
+          "approved",
+          by,
+          `memory_proposal:${proposalId}`,
+        );
+        if (!dec.ok) {
+          if (ownTx) db.exec("ROLLBACK");
+          return false;
+        }
+      }
+      const applied = markApplied(db, row.pending_write_id);
+      if (!applied.ok) {
+        if (ownTx) db.exec("ROLLBACK");
+        return false;
+      }
+    }
+
+    if (row.memory_id && row.kind === "promote" && row.to_layer) {
+      db.prepare(
+        `UPDATE memory_item SET layer = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id = ?`,
+      ).run(row.to_layer, row.memory_id);
+    }
+    if (row.memory_id && row.kind === "forget") {
+      db.prepare(
+        `UPDATE memory_item
+         SET status = 'forgotten', forgotten_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+             forget_reason = 'proposal_accepted', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id = ?`,
+      ).run(row.memory_id);
+    }
+
     db.prepare(
       `UPDATE memory_proposal
-       SET status = 'rejected', resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), resolved_by = ?
+       SET status = 'accepted', resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), resolved_by = ?
        WHERE id = ?`,
     ).run(by, proposalId);
+    appendAudit(db, {
+      category: "approval",
+      action: "memory_proposal_accepted",
+      actor: by,
+      subjectKind: "memory",
+      subjectId: row.memory_id ?? proposalId,
+      detail: {
+        proposalId,
+        kind: row.kind,
+        toLayer: row.to_layer,
+        pendingWriteId: row.pending_write_id,
+      },
+    });
+    if (ownTx) db.exec("COMMIT");
     return true;
+  } catch (err) {
+    if (ownTx) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+    }
+    throw err;
   }
-
-  if (row.memory_id && row.kind === "promote" && row.to_layer) {
-    db.prepare(
-      `UPDATE memory_item SET layer = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-       WHERE id = ?`,
-    ).run(row.to_layer, row.memory_id);
-  }
-  if (row.memory_id && row.kind === "forget") {
-    db.prepare(
-      `UPDATE memory_item
-       SET status = 'forgotten', forgotten_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-           forget_reason = 'proposal_accepted', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-       WHERE id = ?`,
-    ).run(row.memory_id);
-  }
-
-  db.prepare(
-    `UPDATE memory_proposal
-     SET status = 'accepted', resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), resolved_by = ?
-     WHERE id = ?`,
-  ).run(by, proposalId);
-  return true;
 }
 
 export function listMemoryProposals(

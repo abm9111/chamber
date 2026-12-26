@@ -417,6 +417,11 @@ async function callTool(
     case "chamber_ask": {
       const question = String(args.question ?? "").trim();
       if (!question) throw new Error("chamber_ask: `question` is required");
+      for (const flag of ["strict", "exact", "semantic"] as const) {
+        if (args[flag] !== undefined && typeof args[flag] !== "boolean") {
+          throw new Error(`chamber_ask: \`${flag}\` must be true or false`);
+        }
+      }
       const exact = args.exact === true;
       const semantic = args.semantic === true;
       // The CLI refuses this combination rather than silently picking one, and

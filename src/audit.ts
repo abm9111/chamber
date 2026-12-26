@@ -280,6 +280,28 @@ export function verifyAuditChain(db: DatabaseSync): ChainVerifyResult {
         reason: `prev_hash mismatch at seq=${r.seq}`,
       };
     }
+    let detail: Record<string, unknown> | undefined;
+    if (r.detail_json) {
+      try {
+        const parsed: unknown = JSON.parse(r.detail_json);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return {
+            ok: false,
+            checked,
+            brokenAtSeq: r.seq,
+            reason: `corrupt detail_json at seq=${r.seq}: expected object`,
+          };
+        }
+        detail = parsed as Record<string, unknown>;
+      } catch {
+        return {
+          ok: false,
+          checked,
+          brokenAtSeq: r.seq,
+          reason: `corrupt detail_json at seq=${r.seq}: invalid JSON`,
+        };
+      }
+    }
     const input: AuditAppendInput = {
       category: r.category as AuditCategory,
       action: r.action,
@@ -290,7 +312,7 @@ export function verifyAuditChain(db: DatabaseSync): ChainVerifyResult {
       turnId: r.turn_id ?? undefined,
       sessionId: r.session_id ?? undefined,
       profileId: r.profile_id ?? undefined,
-      detail: r.detail_json ? (JSON.parse(r.detail_json) as Record<string, unknown>) : undefined,
+      detail,
     };
     const payload = canonicalPayload(input, r.id, r.created_at);
     const expected = sha256(`${prevHash}\n${payload}`);
@@ -308,13 +330,25 @@ export function verifyAuditChain(db: DatabaseSync): ChainVerifyResult {
 
   const tip = db
     .prepare(`SELECT last_hash, last_seq FROM audit_chain_tip WHERE id = 1`)
-    .get() as { last_hash: string; last_seq: number };
+    .get() as { last_hash: string; last_seq: number } | undefined;
 
-  if (rows.length > 0 && tip.last_hash !== prevHash) {
+  if (!tip) {
     return {
       ok: false,
       checked,
-      reason: "tip last_hash does not match final entry_hash",
+      reason: "audit_chain_tip row is missing",
+    };
+  }
+
+  const lastSeq = rows.length > 0 ? rows[rows.length - 1]!.seq : 0;
+  if (tip.last_hash !== prevHash || tip.last_seq !== lastSeq) {
+    return {
+      ok: false,
+      checked,
+      reason:
+        rows.length === 0
+          ? "audit_event table is empty while audit_chain_tip is non-genesis"
+          : "tip last_hash or last_seq does not match final audit_event",
     };
   }
 
